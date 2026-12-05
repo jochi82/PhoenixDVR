@@ -1,0 +1,133 @@
+#!/bin/bash
+# Runs in the stock initramfs; the live Alpine root is a directory on the HDD.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/root TERM=vt100
+unset LD_PRELOAD LD_LIBRARY_PATH ENV BASH_ENV
+BB=/bin/busybox
+DISK=/mnt/phoenix-root-disk
+ROOT=/mnt/alpine-root
+fail() {
+ echo "AUTOSTART STOPPED: $*"
+ echo 'Do not exit PID 1. Capture output; power-cycle normally for recovery.'
+ exec /bin/bash -i
+ while :; do "$BB" sleep 60; done
+}
+[ "$$" = 1 ] || { echo 'Requires PID 1'; exit 1; }
+echo ALPINE_DISK_ROOT_V1
+"$BB" mount -t proc proc /proc || fail proc
+"$BB" mount -t sysfs sysfs /sys || fail sysfs
+"$BB" mount -t devtmpfs devtmpfs /dev || fail devtmpfs
+while read -r device dest fs opts rest; do
+ case "$dest:$fs" in /:rootfs|/proc:proc|/sys:sysfs|/dev:devtmpfs) : ;; *) fail "Unexpected mount $dest" ;; esac
+done < /proc/mounts
+# This is the verified private boot archive copied by the disk-bound selector.
+"$BB" tar -xOzf /alpine.tar.gz ./etc/phoenix/disk.conf > /phoenix-disk.conf || fail disk-policy
+. /phoenix-disk.conf || fail disk-policy
+[ "$("$BB" cat /sys/class/block/sda/device/model | "$BB" tr -d ' \n')" = "$DISK_MODEL" ] || fail disk-model
+[ "$("$BB" cat /sys/class/block/sda/size)" = "$DISK_SECTORS" ] || fail disk-size
+[ "$("$BB" cat /sys/class/block/sda1/size)" = "$PART_SECTORS" ] || fail partition-size
+"$BB" mkdir -p "$DISK" "$ROOT" || fail mountpoints
+"$BB" mount -t xfs -o rw,noatime /dev/sda1 "$DISK" || fail mount-disk
+[ "$("$BB" cat "$DISK/alpine-system/storage-id.txt")" = ALPINE_HDD_SYSTEM_V1 ] || fail system-identity
+STORE="$DISK/phoenix-user-system"
+[ ! -L "$STORE" ] || fail store-link
+"$BB" mkdir -p "$STORE" || fail store
+"$BB" chmod 700 "$STORE" || fail store-mode
+LIVE="$STORE/root"
+SEED="$STORE/root.preparing"
+[ ! -L "$LIVE" ] && [ ! -L "$SEED" ] || fail root-link
+# SHA-1 is only a change detector; signed-package trust still uses SHA-256.
+# Stock BusyBox 1.21.1 has sha1sum but no sha256sum applet.
+digest=$("$BB" sha1sum /alpine.tar.gz) || fail boot-hash
+digest=${digest%% *}
+previous=
+if [ -e "$LIVE" ]; then
+ [ "$("$BB" cat "$LIVE/.phoenix-root-id")" = PHOENIX_DISK_ROOT_V1 ] || fail root-identity
+ "$BB" cmp /phoenix-disk.conf "$LIVE/etc/phoenix/disk.conf" || fail root-disk-policy
+ previous=$("$BB" cat "$LIVE/.phoenix-boot-sha1") || fail root-boot-hash
+fi
+if [ "$previous" != "$digest" ]; then
+ # A fully extracted seed can resume an interrupted merge. Partial extraction
+ # is retained for inspection; it can never become the running root.
+ if [ -e "$SEED" ]; then
+  [ "$("$BB" cat "$SEED/.phoenix-seed-sha1")" = "$digest" ] || fail 'Incomplete root.preparing; inspect from recovery before removing it'
+ else
+  "$BB" mkdir "$SEED" || fail seed-directory
+  (cd "$SEED" && "$BB" tar -xzf /alpine.tar.gz) || fail extract
+  echo "$digest" > "$SEED/.phoenix-seed-sha1" || fail seed-marker
+  "$BB" sync
+ fi
+ [ "$("$BB" cat "$SEED/etc/alpine-release")" = 3.24.3 ] || fail release
+ if [ -e "$LIVE" ]; then
+  # Merge only Phoenix boot scripts and the freshly preserved identity.
+  # Package files, APK database, other configuration and app data stay on disk.
+  for dir in usr usr/local usr/local/bin usr/local/sbin etc etc/phoenix root; do
+   [ ! -L "$LIVE/$dir" ] && [ -d "$LIVE/$dir" ] || fail "Unsafe root directory $dir"
+  done
+  for dir in usr/local/bin usr/local/sbin; do
+   for source in "$SEED/$dir/"*; do
+    [ -f "$source" ] && [ ! -L "$source" ] || fail managed-script
+    name=${source##*/}
+    [ ! -L "$LIVE/$dir/$name" ] && [ ! -d "$LIVE/$dir/$name" ] && [ ! -L "$LIVE/$dir/.$name.new" ] && [ ! -d "$LIVE/$dir/.$name.new" ] || fail managed-script-link
+    "$BB" cp -p "$source" "$LIVE/$dir/.$name.new" || fail copy-script
+    "$BB" mv -f "$LIVE/$dir/.$name.new" "$LIVE/$dir/$name" || fail replace-script
+   done
+  done
+  for name in etc/passwd etc/group etc/shadow etc/hostname etc/phoenix/disk.conf etc/phoenix/firmware-policy; do
+   [ ! -L "$LIVE/$name" ] && [ ! -d "$LIVE/$name" ] && [ ! -L "$LIVE/$name.new" ] && [ ! -d "$LIVE/$name.new" ] || fail identity-link
+   "$BB" cp -p "$SEED/$name" "$LIVE/$name.new" || fail copy-identity
+   "$BB" mv -f "$LIVE/$name.new" "$LIVE/$name" || fail replace-identity
+  done
+  for dir in etc/dropbear root/.ssh; do
+   # Replace these directories so revoked keys cannot reappear.
+   [ ! -L "$LIVE/$dir" ] || fail identity-directory-link
+   "$BB" rm -rf "$LIVE/$dir" || fail remove-identity
+   "$BB" cp -a "$SEED/$dir" "$LIVE/$dir" || fail replace-identity-directory
+  done
+ else
+  echo PHOENIX_DISK_ROOT_V1 > "$SEED/.phoenix-root-id" || fail root-marker
+  echo "$digest" > "$SEED/.phoenix-boot-sha1" || fail initial-boot-marker
+  "$BB" sync
+  "$BB" mv "$SEED" "$LIVE" || fail publish-root
+ fi
+ [ ! -L "$LIVE/.phoenix-boot-sha1.new" ] || fail boot-marker-link
+ echo "$digest" > "$LIVE/.phoenix-boot-sha1.new" || fail boot-marker
+ "$BB" sync
+ "$BB" mv -f "$LIVE/.phoenix-boot-sha1.new" "$LIVE/.phoenix-boot-sha1" || fail publish-boot-marker
+ "$BB" sync
+fi
+# Also finish cleanup if power failed after the boot marker was committed.
+if [ -e "$SEED" ]; then
+ [ "$("$BB" cat "$SEED/.phoenix-seed-sha1")" = "$digest" ] || fail seed-cleanup-identity
+ "$BB" rm -rf "$SEED" || fail seed-cleanup
+ "$BB" sync
+fi
+# switch_root requires a mountpoint; bind the HDD subdirectory onto one.
+"$BB" mount -o bind "$LIVE" "$ROOT" || fail bind-root
+for dir in proc sys dev run tmp mnt mnt/recording-disk; do
+ [ ! -L "$ROOT/$dir" ] || fail "Mountpoint link $dir"
+ "$BB" mkdir -p "$ROOT/$dir" || fail directories
+done
+# The box's own Wi-Fi driver and tools exist only in this (stock, decrypted) startup image,
+# which switch_root empties. Copy them to the RAM root for phoenix-wifi, which checks them
+# by SHA-256. Never stops the boot.
+if "$BB" mkdir -p "$ROOT/var/lib/stock-wifi"; then
+ for f in /home/hybroad/lib/wl_pcie.ko /home/hybroad/bin/wl /home/hybroad/bin/nvram_iton.txt /home/hybroad/bin/nvram_wnc.txt; do
+  [ -f "$f" ] && "$BB" cp "$f" "$ROOT/var/lib/stock-wifi/" 2>/dev/null
+ done
+fi
+"$ROOT/lib/ld-musl-armhf.so.1" --library-path "$ROOT/lib" "$ROOT/bin/busybox" echo ALPINE_LOADER_OK || fail loader
+"$BB" mount -t tmpfs -o mode=0755,size=32m tmpfs "$ROOT/run" || fail run-tmpfs
+"$BB" mount -t tmpfs -o mode=1777,size=64m tmpfs "$ROOT/tmp" || fail tmp-tmpfs
+echo PHOENIX_DISK_ROOT_V1 > "$ROOT/run/phoenix-root-mode" || fail runtime-marker
+"$BB" rm -f /alpine.tar.gz /phoenix-disk.conf || fail release-boot-copy
+cd / || fail cd
+"$BB" mount -o move "$DISK" "$ROOT/mnt/recording-disk" || fail move-disk
+"$BB" mount -o move /sys "$ROOT/sys" || fail move-sys
+"$BB" mount -o move /proc "$ROOT/proc" || fail move-proc
+"$BB" mount -o move /dev "$ROOT/dev" || fail move-dev
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+echo 'Entering HDD-backed Alpine init'
+shopt -s execfail
+exec "$ROOT/lib/ld-musl-armhf.so.1" --library-path "$ROOT/lib" "$ROOT/bin/busybox" switch_root -c /dev/console "$ROOT" /sbin/init
+fail switch-root-exec

@@ -1,0 +1,10 @@
+{
+  "code_exceptions": {
+    "source/tvheadend/setup.py": {
+      "refetch_period": "Tvheadend's external IPTV automatic-network API property."
+    },
+    "source/tuner-manager/test-manager.c": {
+      "atomic_fetch_add": "C standard atomic API used by hardware mocks; not a project-created identifier."
+    }
+  }
+}

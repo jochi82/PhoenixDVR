@@ -1,0 +1,15 @@
+#!/bin/sh
+# Invoked only by PID 1's data-stop shutdown action, after Phoenix services stop.
+set -eu
+[ "$PPID" = 1 ] || { echo 'Requires init shutdown' >&2; exit 1; }
+[ "$(cat /run/phoenix-root-mode)" = PHOENIX_DISK_ROOT_V1 ] || exit 1
+awk '$1=="/dev/sda1" && $2=="/mnt/recording-disk" && $3=="xfs" {ok=1} END {exit !ok}' /proc/mounts || exit 1
+# User-installed applications may still hold writable files on the root disk.
+# Linux excludes PID 1 and this calling process from kill(-1).
+kill -TERM -1 2>/dev/null || :
+sleep 2
+kill -KILL -1 2>/dev/null || :
+sync
+# Remount the original filesystem mount, not just the bind mount at /.
+mount -o remount,ro /mnt/recording-disk
+echo PHOENIX_ROOT_READ_ONLY

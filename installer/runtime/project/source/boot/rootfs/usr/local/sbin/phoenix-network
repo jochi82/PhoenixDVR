@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""Phoenix network configuration: Ethernet (eth0) and Wi-Fi (wlan0) addresses.
+
+Settings live in /mnt/recording-disk/phoenix-pvr/settings/network.json (written by the
+menu's Settings > Network configuration and by the Windows installer):
+
+  {"version": 1,
+   "ethernet": {"mode": "dhcp", "dns": []},
+   "wifi": {"mode": "static", "address": "192.168.1.60", "netmask": "255.255.255.0",
+            "gateway": "192.168.1.1", "dns": ["192.168.1.1", "1.1.1.1"]}}
+
+"dhcp" takes everything from the router; a "dns" list there replaces the router's DNS
+servers. "static" needs address, netmask and gateway; with no DNS servers the gateway is
+used. A missing or unreadable file means DHCP on both. The Wi-Fi network name and password
+stay in wifi.json (phoenix-wifi).
+
+A static address is applied through the same event scripts udhcpc runs ("bound" with the
+udhcpc variables), so routes, DNS, SSH and Tvheadend's LAN rule behave as with DHCP.
+
+  phoenix-network show                  saved settings (JSON)
+  phoenix-network status                current addresses, routes and DNS (JSON)
+  phoenix-network set                   JSON settings on stdin: validate and save
+  phoenix-network apply ethernet|wifi   use the saved settings now
+  phoenix-network ethernet-start        boot: DHCP client or static address on eth0
+  phoenix-network dns ethernet|wifi     custom DNS servers for the DHCP scripts, or nothing
+"""
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SETTINGS = Path('/mnt/recording-disk/phoenix-pvr/settings/network.json')
+INTERFACES = {'ethernet': 'eth0', 'wifi': 'wlan0'}
+ETH_DHCP_SCRIPT = '/usr/local/sbin/phoenix-dhcp-event'
+WIFI_DHCP_SCRIPT = '/usr/local/sbin/phoenix-wifi-dhcp'
+ETH_PIDFILE = Path('/var/run/udhcpc.eth0.pid')
+ETH_LOG = Path('/var/log/udhcpc.log')
+MAX_DNS = 3
+IPV4 = re.compile(r'^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$')
+
+
+# ---- Settings ----
+def _address(value, what):
+    if not isinstance(value, str) or not IPV4.fullmatch(value.strip()):
+        raise ValueError(what + ' must be four numbers from 0 to 255, like 192.168.1.20')
+    return value.strip()
+
+
+def _dns(values):
+    if values in (None, ''):
+        return []
+    if isinstance(values, str):
+        values = values.replace(',', ' ').split()
+    if not isinstance(values, list) or len(values) > MAX_DNS:
+        raise ValueError('Up to %d DNS servers' % MAX_DNS)
+    out = []
+    for value in values:
+        server = _address(value, 'A DNS server')
+        address = ipaddress.IPv4Address(server)
+        if address.is_unspecified or address.is_multicast or address.is_loopback or server == '255.255.255.255':
+            raise ValueError('DNS server %s cannot be used' % server)
+        if server not in out:
+            out.append(server)
+    return out
+
+
+def valid_interface(value, name='ethernet'):
+    """Clean settings for one interface, or ValueError with a message for the screen."""
+    if value is None:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError('Settings must be an object')
+    mode = value.get('mode', 'dhcp')
+    if mode not in ('dhcp', 'static'):
+        raise ValueError('Choose automatic (DHCP) or manual (static) addressing')
+    label = 'Ethernet' if name == 'ethernet' else 'Wi-Fi'
+    dns = _dns(value.get('dns'))
+    if mode == 'dhcp':
+        return {'mode': 'dhcp', 'dns': dns}
+    address = _address(value.get('address'), label + ' IP address')
+    netmask = value.get('netmask')
+    if netmask in (None, '') and value.get('prefix') not in (None, ''):
+        prefix = value.get('prefix')
+        if not isinstance(prefix, int) or not 8 <= prefix <= 30:
+            raise ValueError('Subnet prefix must be 8 to 30')
+        netmask = str(ipaddress.IPv4Network('0.0.0.0/%d' % prefix).netmask)
+    netmask = _address(netmask, 'Subnet mask')
+    try:
+        network = ipaddress.IPv4Network(address + '/' + netmask, strict=False)
+    except ValueError:
+        raise ValueError('Subnet mask %s is not valid' % netmask) from None
+    if not 8 <= network.prefixlen <= 30:
+        raise ValueError('Subnet mask must be between 255.0.0.0 and 255.255.255.252')
+    host = ipaddress.IPv4Address(address)
+    if (host.is_unspecified or host.is_multicast or host.is_loopback or host.is_link_local
+            or host in (network.network_address, network.broadcast_address)):
+        raise ValueError('IP address %s cannot be used on this network' % address)
+    gateway = _address(value.get('gateway'), 'Gateway')
+    if ipaddress.IPv4Address(gateway) not in network or gateway == address or \
+            ipaddress.IPv4Address(gateway) in (network.network_address, network.broadcast_address):
+        raise ValueError('Gateway must be another address on the same network as %s' % address)
+    return {'mode': 'static', 'address': address, 'netmask': str(network.netmask),
+            'prefix': network.prefixlen, 'gateway': gateway, 'dns': dns or [gateway]}
+
+
+def valid_settings(value):
+    if not isinstance(value, dict):
+        raise ValueError('Settings must be an object')
+    out = {'version': 1}
+    for name in INTERFACES:
+        out[name] = valid_interface(value.get(name), name)
+    eth, wifi = out['ethernet'], out['wifi']
+    if eth['mode'] == wifi['mode'] == 'static':
+        a = ipaddress.IPv4Network(eth['address'] + '/' + str(eth['prefix']), strict=False)
+        b = ipaddress.IPv4Network(wifi['address'] + '/' + str(wifi['prefix']), strict=False)
+        if eth['address'] == wifi['address']:
+            raise ValueError('Ethernet and Wi-Fi need different IP addresses')
+        if a.overlaps(b) and eth['gateway'] != wifi['gateway']:
+            raise ValueError('Ethernet and Wi-Fi on the same network need the same gateway')
+    return out
+
+
+def load_settings(path=None):
+    try:
+        return valid_settings(json.loads((path or SETTINGS).read_text(encoding='utf-8')))
+    except (OSError, ValueError):
+        return valid_settings({})
+
+
+def save_settings(value, path=None):
+    path = path or SETTINGS
+    value = valid_settings(value)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.network-')
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
+            json.dump(value, stream, indent=1)
+            stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return value
+
+
+def bound_environment(iface, settings):
+    """The variables udhcpc passes to its script, for a static address."""
+    return {'interface': iface, 'ip': settings['address'], 'subnet': settings['netmask'],
+            'mask': str(settings['prefix']), 'router': settings['gateway'], 'dns': ' '.join(settings['dns']),
+            'broadcast': str(ipaddress.IPv4Network(settings['address'] + '/' + str(settings['prefix']),
+                                                   strict=False).broadcast_address)}
+
+
+# ---- Applying ----
+def run_bound(script, iface, settings, run=subprocess.run):
+    env = dict(os.environ, **bound_environment(iface, settings))
+    result = run([script, 'bound'], env=env, stdin=subprocess.DEVNULL, timeout=60)
+    print('NETWORK_STATIC IFACE=%s IP=%s/%d RC=%d' % (iface, settings['address'], settings['prefix'],
+                                                       result.returncode), flush=True)
+    return result.returncode
+
+
+def stop_eth_dhcp(pidfile=ETH_PIDFILE):
+    try:
+        pid = int(pidfile.read_text().strip())
+        cmdline = Path('/proc/%d/cmdline' % pid).read_bytes()
+    except (OSError, ValueError):
+        return
+    if b'udhcpc' not in cmdline:
+        return
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            break
+        time.sleep(0.1)
+    pidfile.unlink(missing_ok=True)
+
+
+def ethernet_start(settings=None, run=subprocess.run, popen=subprocess.Popen):
+    eth = (settings or load_settings())['ethernet']
+    if eth['mode'] == 'static':
+        run(['ip', 'addr', 'flush', 'dev', 'eth0'], check=False, timeout=10)
+        run(['ip', 'route', 'del', 'default', 'dev', 'eth0'], check=False, timeout=10,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return run_bound(ETH_DHCP_SCRIPT, 'eth0', eth, run)
+    # DHCP must not hold the display/menu behind cable or router timeouts; this client
+    # keeps running in the background and renews the lease.
+    log = open(ETH_LOG, 'ab')
+    try:
+        popen(['udhcpc', '-i', 'eth0', '-s', ETH_DHCP_SCRIPT, '-p', str(ETH_PIDFILE), '-f', '-t', '5', '-T', '3'],
+              stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+    finally:
+        log.close()
+    print('NETWORK_DHCP IFACE=eth0', flush=True)
+    return 0
+
+
+def apply(name, run=subprocess.run, popen=subprocess.Popen):
+    settings = load_settings()
+    if name == 'ethernet':
+        stop_eth_dhcp()
+        run(['ip', 'addr', 'flush', 'dev', 'eth0'], check=False, timeout=10)
+        return ethernet_start(settings, run, popen)
+    # Wi-Fi: phoenix-wifi reads these settings when it brings wlan0 up.
+    return run(['/usr/local/sbin/phoenix-wifi', 'restart'], timeout=90, stdout=subprocess.DEVNULL).returncode
+
+
+def custom_dns(name, settings=None):
+    """DNS servers chosen in the menu for a DHCP interface ('' when the router's are used)."""
+    value = (settings or load_settings()).get(name) or {}
+    return ' '.join(value.get('dns') or []) if value.get('mode') == 'dhcp' else ''
+
+
+# ---- Status ----
+def status(run=subprocess.run):
+    def ip(*args):
+        try:
+            return run(['ip'] + list(args), capture_output=True, text=True, timeout=5).stdout or ''
+        except (OSError, subprocess.SubprocessError):
+            return ''
+    settings = load_settings()
+    routes = ip('-4', 'route', 'show', 'default')
+    try:
+        dns = re.findall(r'^nameserver\s+(\S+)', Path('/etc/resolv.conf').read_text(), re.M)
+    except OSError:
+        dns = []
+    out = {'dns': dns[:MAX_DNS]}
+    for name, iface in INTERFACES.items():
+        addr = re.search(r'\binet\s+([0-9.]+)/(\d+)', ip('-4', '-o', 'addr', 'show', 'dev', iface))
+        gateway = re.search(r'default via ([0-9.]+) dev ' + iface + r'\b', routes)
+        try:
+            link = Path('/sys/class/net/%s/carrier' % iface).read_text().strip() == '1'
+        except OSError:
+            link = False
+        out[name] = {'mode': settings[name]['mode'], 'link': link, 'address': addr.group(1) if addr else '',
+                     'prefix': int(addr.group(2)) if addr else 0, 'gateway': gateway.group(1) if gateway else ''}
+    return out
+
+
+def main(argv):
+    command = argv[1] if len(argv) > 1 else 'status'
+    target = argv[2] if len(argv) > 2 else ''
+    try:
+        if command == 'show':
+            print(json.dumps(load_settings())); return 0
+        if command == 'status':
+            print(json.dumps(status())); return 0
+        if command == 'set':
+            saved = save_settings(json.loads(sys.stdin.read(8192)))
+            print(json.dumps({'ok': True, 'settings': saved})); return 0
+        if command == 'dns' and target in INTERFACES:
+            print(custom_dns(target)); return 0
+        if command == 'ethernet-start':
+            return ethernet_start()
+        if command == 'apply' and target in INTERFACES:
+            rc = apply(target)
+            print(json.dumps({'ok': rc == 0})); return 0 if rc == 0 else 1
+    except ValueError as exc:
+        print(json.dumps({'ok': False, 'message': str(exc)})); return 1
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(json.dumps({'ok': False, 'message': 'Network change failed: ' + type(exc).__name__})); return 1
+    print(__doc__, file=sys.stderr)
+    return 64
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

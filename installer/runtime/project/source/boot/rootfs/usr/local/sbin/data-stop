@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+cd /
+# Service/update stops retain the HDD; only init shutdown remounts it read-only.
+if [ "$PPID" = 1 ] && [ -f /run/phoenix-root-mode ]; then
+ trap 'exec /usr/local/sbin/phoenix-root-shutdown' EXIT
+fi
+touch /run/nexus-tuner-shutdown /run/tvheadend-stop-request
+# Finish/cancel the explicit setup job before stopping tuners or unmounting its log.
+[ ! -f /data/phoenix/tvheadend/setup.py ] || python3 -I /data/phoenix/tvheadend/setup.py stop || exit 1
+[ ! -f /data/native-frontend/html-control.sh ] || /bin/sh /data/native-frontend/html-control.sh stop || exit 1
+[ ! -f /data/native-frontend/control.sh ] || /bin/sh /data/native-frontend/control.sh stop || exit 1
+/usr/local/sbin/tvheadend-stop || exit 1
+[ ! -f /data/nexus-tuner-manager/control.sh ] || /bin/sh /data/nexus-tuner-manager/control.sh stop || exit 1
+# The Wi-Fi driver must unload before the display server goes (it holds Nexus DMA memory).
+/usr/local/sbin/phoenix-wifi stop >> /var/log/wifi.log 2>&1 || :
+/usr/local/sbin/nexus-display-stop || exit 1
+/usr/local/sbin/phoenix-time save >> /var/log/network-time.log 2>&1 || :
+sync
+if awk '$2=="/data" {ok=1} END {exit !ok}' /proc/mounts; then umount /data; fi
+/usr/local/sbin/recording-disk stop
+if [ -f /run/phoenix-root-mode ]; then
+ echo DATA_STOPPED_DISK_ROOT > /run/alpine-data-status
+else
+ echo DATA_UNMOUNTED > /run/alpine-data-status
+fi
