@@ -40,9 +40,9 @@ class WifiPageTests(unittest.TestCase):
         self.menu.command('OK')
         self.assertEqual(self.calls, [('import-stock',), ('restart',)])
         self.assertIn('Connecting to Home', self.menu.message)
-        self.status.write_text(json.dumps({'state': 'connected', 'ip': '192.168.4.226', 'rssi': -61}))
+        self.status.write_text(json.dumps({'state': 'connected', 'ip': '198.51.100.226', 'rssi': -61}))
         self.menu.refresh()
-        self.assertEqual(self.rows()[:3], ['Network: Home', 'Status: Connected (192.168.4.226, signal -61 dBm)',
+        self.assertEqual(self.rows()[:3], ['Network: Home', 'Status: Connected (198.51.100.226, signal -61 dBm)',
                                            'Turn Wi-Fi off'])
         self.assertNotIn('secret', ' '.join(self.rows()) + self.menu.message)
 

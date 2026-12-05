@@ -62,6 +62,7 @@ for name in args.files:
     for section in sections:
         section_name=table[section[0]:].split(b'\0',1)[0]
         assert not section_name.startswith((b'.debug',b'.zdebug',b'.stab',b'.gnu_debug')), ('Debug section',p,section_name)
+        assert section_name!=b'.comment', ('Toolchain .comment section',p)
     for pattern in (rb'(?i)\b[A-Z]:[\\/]',rb'/(?:home|Users)/[A-Za-z0-9_.-]+/',rb'\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+'):
         assert not re.search(pattern,data), ('Local build path',p)
     assert not [v for v in item['versions'] if v>(2,18)], (p,item['versions'])

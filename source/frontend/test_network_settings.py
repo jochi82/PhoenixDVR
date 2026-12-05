@@ -19,7 +19,7 @@ class FakeTool:
         self.calls.append((args, data))
         if args[0] == 'status':
             return {'dns': ['192.168.1.1'],
-                    'ethernet': {'mode': 'dhcp', 'link': True, 'address': '192.168.1.216', 'prefix': 24,
+                    'ethernet': {'mode': 'dhcp', 'link': True, 'address': '192.168.1.100', 'prefix': 24,
                                  'gateway': '192.168.1.1'},
                     'wifi': {'mode': 'dhcp', 'link': False, 'address': '', 'prefix': 0, 'gateway': ''}}
         if args[0] == 'set':
@@ -67,7 +67,7 @@ class NetworkPageTests(unittest.TestCase):
     def test_overview_shows_ethernet_wifi_and_dns(self):
         self.open_network()
         rows = [x[0] for x in self.menu.items]
-        self.assertEqual(rows[0], 'Ethernet: 192.168.1.216 (automatic)')
+        self.assertEqual(rows[0], 'Ethernet: 192.168.1.100 (automatic)')
         self.assertEqual(rows[1], 'Wi-Fi network: Home')
         self.assertEqual(rows[2], 'Wi-Fi address: Not connected (automatic)')
         self.assertIn('192.168.1.1', self.menu.message)
@@ -84,11 +84,11 @@ class NetworkPageTests(unittest.TestCase):
         self.assertEqual(self.menu.items[0][0], 'Addressing: Automatic (DHCP)')
         self.keys('OK')                                  # -> static, from the current lease
         rows = [x[0] for x in self.menu.items]
-        self.assertEqual(rows[:4], ['Addressing: Manual (static)', 'IP address: 192.168.1.216',
+        self.assertEqual(rows[:4], ['Addressing: Manual (static)', 'IP address: 192.168.1.100',
                                     'Subnet mask: 255.255.255.0', 'Gateway: 192.168.1.1'])
         self.keys('DOWN', 'OK')                          # edit the IP address
         self.assertEqual(self.menu.page, 'net-edit')
-        self.assertEqual(self.menu.items[0][0], '192.168.1.216')
+        self.assertEqual(self.menu.items[0][0], '192.168.1.100')
         self.keys('LEFT', 'LEFT', 'LEFT', 'D5', 'D0')
         self.assertEqual(self.menu.items[0][0], '192.168.1.50_')
         self.keys('OK')
@@ -123,7 +123,7 @@ class NetworkPageTests(unittest.TestCase):
         self.assertIn('all four parts', self.menu.message)
         self.keys('BACK')
         self.assertEqual(self.menu.page, 'net-iface')
-        self.assertEqual(self.menu.items[1][0], 'IP address: 192.168.1.216')   # unchanged
+        self.assertEqual(self.menu.items[1][0], 'IP address: 192.168.1.100')   # unchanged
 
     def test_custom_dns_with_dhcp_and_empty_means_automatic(self):
         self.open_network()

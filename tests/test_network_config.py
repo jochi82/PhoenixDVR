@@ -70,8 +70,8 @@ class ValidationTests(unittest.TestCase):
     def test_save_and_load_round_trip_and_bad_file_means_dhcp(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d)/'settings/network.json'
-            saved = net.save_settings({'wifi': {'mode': 'static', 'address': '192.168.4.20', 'netmask': '255.255.255.0',
-                                                'gateway': '192.168.4.1'}}, path)
+            saved = net.save_settings({'wifi': {'mode': 'static', 'address': '198.51.100.20', 'netmask': '255.255.255.0',
+                                                'gateway': '198.51.100.1'}}, path)
             self.assertEqual(net.load_settings(path), saved)
             self.assertEqual(path.stat().st_mode & 0o777, 0o644)
             path.write_text('{broken')
@@ -79,8 +79,8 @@ class ValidationTests(unittest.TestCase):
 
     def test_custom_dns_only_for_dhcp(self):
         settings = net.valid_settings({'ethernet': {'mode': 'dhcp', 'dns': ['1.1.1.1', '9.9.9.9']},
-                                       'wifi': {'mode': 'static', 'address': '192.168.4.20', 'netmask': '255.255.255.0',
-                                                'gateway': '192.168.4.1'}})
+                                       'wifi': {'mode': 'static', 'address': '198.51.100.20', 'netmask': '255.255.255.0',
+                                                'gateway': '198.51.100.1'}})
         self.assertEqual(net.custom_dns('ethernet', settings), '1.1.1.1 9.9.9.9')
         self.assertEqual(net.custom_dns('wifi', settings), '')
 
@@ -141,12 +141,12 @@ class ScriptTests(unittest.TestCase):
         calls = []
         radio = wifi.Radio(run=lambda args, **k: calls.append((args, k.get('env'))) or Result(),
                            popen=lambda *a, **k: self.fail('no DHCP client for a static address'))
-        static = net.valid_interface({'mode': 'static', 'address': '192.168.4.20', 'netmask': '255.255.255.0',
-                                      'gateway': '192.168.4.1'}, 'wifi')
+        static = net.valid_interface({'mode': 'static', 'address': '198.51.100.20', 'netmask': '255.255.255.0',
+                                      'gateway': '198.51.100.1'}, 'wifi')
         with patch.object(wifi, 'network_settings', lambda name: static):
             radio.start_dhcp()
         self.assertEqual(calls[0][0], [wifi.DHCP_SCRIPT, 'bound'])
-        self.assertEqual((calls[0][1]['interface'], calls[0][1]['ip']), ('wlan0', '192.168.4.20'))
+        self.assertEqual((calls[0][1]['interface'], calls[0][1]['ip']), ('wlan0', '198.51.100.20'))
 
 
 if __name__ == '__main__':

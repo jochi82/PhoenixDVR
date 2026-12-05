@@ -146,7 +146,7 @@ class EthernetFirstTests(unittest.TestCase):
         return Recorder({'ip route show default': routes})
 
     def test_unplugged_cable_hands_default_route_to_wifi(self):
-        run = self.run_with('default via 192.168.1.1 dev eth0  metric 202\ndefault via 192.168.4.1 dev wlan0  metric 600\n')
+        run = self.run_with('default via 192.168.1.1 dev eth0  metric 202\ndefault via 198.51.100.1 dev wlan0  metric 600\n')
         with patch.object(wifi, 'use_wifi_dns') as dns:
             self.assertEqual(wifi.ethernet_first(run, eth_carrier=False), 'wifi')
         self.assertIn(['ip', 'route', 'del', 'default', 'dev', 'eth0'], run.calls)
@@ -155,7 +155,7 @@ class EthernetFirstTests(unittest.TestCase):
         self.assertIsNone(wifi.ethernet_first(run, eth_carrier=True))
 
     def test_cable_back_renews_ethernet_lease(self):
-        run = self.run_with('default via 192.168.4.1 dev wlan0  metric 600\n')
+        run = self.run_with('default via 198.51.100.1 dev wlan0  metric 600\n')
         with patch.object(wifi.Path, 'read_text', return_value='4242\n'), patch.object(wifi.os, 'kill') as kill:
             self.assertEqual(wifi.ethernet_first(run, eth_carrier=True), 'ethernet')
         kill.assert_called_once_with(4242, wifi.signal.SIGUSR1)

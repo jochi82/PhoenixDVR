@@ -65,12 +65,12 @@ class XMLTVTests(unittest.TestCase):
         self.worker = xmltv.Importer(self.api, self.store, retrieve=lambda *args: FEED, sender=self.api.send)
 
     def enable(self, mode='supplement', **values):
-        config = dict(self.store.config(), mode=mode, url=xmltv.INDEX + 'Melbourne/epg.xml', **values)
+        config = dict(self.store.config(), mode=mode, url=xmltv.INDEX + 'all/epg.xml', **values)
         self.store.save(config)
 
     def test_index_includes_new_regions_and_rejects_other_links(self):
-        with patch.object(xmltv, 'download', return_value=b'<a href="Melbourne/">M</a><a href="New_Region/">N</a><a href="../">up</a><a href="https://evil/">x</a><a href="epg.xml">x</a>'):
-            self.assertEqual(xmltv.discover(), ['Melbourne', 'New_Region'])
+        with patch.object(xmltv, 'download', return_value=b'<a href="Known_Region/">K</a><a href="New_Region/">N</a><a href="../">up</a><a href="https://evil/">x</a><a href="epg.xml">x</a>'):
+            self.assertEqual(xmltv.discover(), ['Known_Region', 'New_Region'])
 
     def test_plain_and_gzip_xmltv_and_external_dtd(self):
         for data in (FEED, gzip.compress(FEED)):
@@ -173,9 +173,9 @@ class XMLTVTests(unittest.TestCase):
         self.assertEqual(menu.page, 'epg-settings')
         menu.command('OK')
         self.assertEqual(menu.page, 'epg-feeds')
-        menu.selection = [item[1] for item in menu.items].index('Melbourne')
+        menu.selection = [item[1] for item in menu.items].index('all')
         menu.command('OK')
-        self.assertEqual(self.store.config()['url'], xmltv.INDEX + 'Melbourne/epg.xml')
+        self.assertEqual(self.store.config()['url'], xmltv.INDEX + 'all/epg.xml')
         self.assertEqual(self.store.config()['mode'], 'off')
         menu.command('DOWN'); menu.command('OK')
         menu.command('DOWN'); menu.command('OK')
