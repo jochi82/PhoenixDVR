@@ -178,7 +178,8 @@ def prepare(args):
         raise ValueError('Run on the armv7 box as root')
     if os.uname().release != '4.1.20-1.9' or 'bmem=768m@1279m bmem=970m@2099m' not in Path('/proc/cmdline').read_text():
         raise ValueError('Unsupported kernel or memory layout')
-    if not any(line.split()[:3] == ['/dev/sda1', str(DISK), 'xfs'] for line in Path('/proc/mounts').read_text().splitlines()):
+    targets=[fields[0] for line in Path('/proc/mounts').read_text().splitlines() if (fields:=line.split()) and fields[0] in ('/dev/sda','/dev/sda1') and fields[1:3]==[str(DISK),'xfs']]
+    if len(targets)!=1:
         raise ValueError('Expected XFS disk is not mounted at the supported path')
     vendor_files, browser_files, catalog = dependencies(package, args.vendor_root, args.fonts, args.module, getattr(args,'ignore_target_shas',False))
     keys = public_keys(args.authorized_key)
@@ -190,7 +191,7 @@ def prepare(args):
         raise ValueError('Candidate must be a new directory outside the active alpine-system')
     model = Path('/sys/class/block/sda/device/model').read_text().strip()
     sectors = int(Path('/sys/class/block/sda/size').read_text())
-    part = int(Path('/sys/class/block/sda1/size').read_text())
+    part = int((Path('/sys/class/block')/Path(targets[0]).name/'size').read_text())
     # The installer may be on a temporary direct link. Runtime DHCP supplies
     # the household subnet; never persist the installation transport as the LAN.
     auto_lan = not args.allowed
@@ -222,7 +223,7 @@ def prepare(args):
         for path in (root/folder).iterdir(): path.chmod(0o755)
     renderer = module('phoenix_device_layout', package/'project/tools/render-device-config.py')
     layout = output/'layout'
-    renderer.render(layout, model, sectors, part, args.hostname, args.band_plan, args.timezone)
+    renderer.render(layout, model, sectors, part, args.hostname, args.band_plan, args.timezone, Path(targets[0]).name)
     shutil.copytree(layout/'hdd/alpine-system', system, dirs_exist_ok=True)
     shutil.copytree(layout/'rootfs', root, dirs_exist_ok=True)
     (root/'etc/phoenix/firmware-policy').write_text('RELAXED_VENDOR_HASHES_V1\n' if getattr(args,'ignore_target_shas',False) else 'STRICT_VENDOR_HASHES_V1\n')
@@ -283,7 +284,7 @@ def prepare(args):
     archive.chmod(0o600)
     critical = sorted(p.relative_to(system).as_posix() for p in system.rglob('*') if p.is_file() and not p.is_symlink())
     ready = {'state':'ready','fresh_setup':getattr(args,'fresh_setup',False),'ignore_target_shas':getattr(args,'ignore_target_shas',False),'ssh_host_fingerprint':fingerprint,'package_id':manifest['id'],'disk_model':''.join(model.split()),
-             'disk_sectors':sectors,'part_sectors':part,'files':{p:sha(system/p) for p in critical}}
+             'disk_sectors':sectors,'part_sectors':part,'disk_node':Path(targets[0]).name,'files':{p:sha(system/p) for p in critical}}
     (output/'candidate.json').write_text(json.dumps(ready,indent=2)+'\n')
     shutil.rmtree(root); shutil.rmtree(layout)
     os.sync()

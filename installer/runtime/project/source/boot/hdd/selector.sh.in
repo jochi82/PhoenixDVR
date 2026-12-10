@@ -16,13 +16,13 @@ disk=/mnt/hdd-boot
 "$BB" mount -t devtmpfs devtmpfs /dev || recover
 "$BB" mkdir -p "$disk" || recover
 n=0
-while [ ! -b /dev/sda1 ]; do
+while [ ! -b /dev/@DISK_NODE@ ]; do
  n=$((n+1)); [ "$n" -lt 30 ] || recover
  "$BB" sleep 1
 done
 [ "$("$BB" cat /sys/class/block/sda/size)" = @DISK_SECTORS@ ] || recover
-[ "$("$BB" cat /sys/class/block/sda1/size)" = @PART_SECTORS@ ] || recover
-"$BB" mount -t xfs -o rw,noatime /dev/sda1 "$disk" || recover
+[ "$("$BB" cat /sys/class/block/@DISK_NODE@/size)" = @PART_SECTORS@ ] || recover
+"$BB" mount -t xfs -o rw,noatime /dev/@DISK_NODE@ "$disk" || recover
 [ "$("$BB" cat "$disk/alpine-system/storage-id.txt")" = ALPINE_HDD_SYSTEM_V1 ] || recover
 src="$disk/alpine-system/boot"
 stock=0

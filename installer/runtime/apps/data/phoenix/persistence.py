@@ -220,7 +220,12 @@ def main():
     parser.add_argument('--disk',type=Path,default=DISK)
     args=parser.parse_args()
     mounts=Path('/proc/mounts').read_text().splitlines()
-    if not any(v.split()[:3]==['/dev/sda1',str(args.disk),'xfs'] for v in mounts):
+    disk_config = Path('/etc/phoenix/disk.conf').read_text().splitlines()
+    nodes = [line.split('=', 1)[1].strip() for line in disk_config if line.startswith('DISK_NODE=')]
+    node = nodes[0] if len(nodes) == 1 else ('sda1' if not nodes else '')
+    if node not in ('sda', 'sda1'):
+        raise ValueError('Invalid configured HDD node')
+    if not any(v.split()[:3] == ['/dev/'+node, str(args.disk), 'xfs'] for v in mounts):
         raise ValueError('The verified HDD must be mounted')
     print('PERSISTENT_SETTINGS_READY',initialize(args.data,args.disk))
 
