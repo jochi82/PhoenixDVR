@@ -39,7 +39,7 @@ def build(package,output,minimal=True):
    (p/destination).write_bytes(data)
  if not minimal:
   (p/'base-rootfs.tar.gz').write_bytes(base);shutil.copyfile(package,p/'clean-boot-package.tar.gz')
- for name in ('stage1.sh','stage2.py','harvest.py','network-bridge.py','diagnostics-init.sh','recovery.py','slots.py'):(p/name).write_text((ROOT/'bootstrap'/name).read_text(encoding='utf-8-sig'),encoding='utf-8',newline='\n')
+ for name in ('stage1.sh','stage2.py','harvest.py','network-bridge.py','diagnostics-init.sh','recovery.py','slots.py','storage.py','setup_display.py','local_keyboard.py'):(p/name).write_text((ROOT/'bootstrap'/name).read_text(encoding='utf-8-sig'),encoding='utf-8',newline='\n')
  (p/'usb-id.txt').write_text('PHOENIX_INSTALLER_USB_V2\n',newline='\n');(p/'boot.txt').write_bytes(boot)
  # A BOLT batch file, not a Windows command script. Stock signed kernel only.
  command=installer_template()
@@ -50,7 +50,7 @@ def build(package,output,minimal=True):
  files=sorted(x for x in output.rglob('*') if x.is_file())
  (p/'SHA256SUMS').write_bytes(''.join(sha(x)+'  '+x.relative_to(output).as_posix()+'\n' for x in files).encode('ascii'))
  files=sorted(x for x in output.rglob('*') if x.is_file())
- payload={'Format':1,'ProtocolVersion':5,'Files':[{'Path':x.relative_to(output).as_posix(),'Sha256':sha(x),'Bytes':x.stat().st_size} for x in files]}
+ payload={'Format':1,'ProtocolVersion':7,'Files':[{'Path':x.relative_to(output).as_posix(),'Sha256':sha(x),'Bytes':x.stat().st_size} for x in files]}
  (output/'payload.json').write_text(json.dumps(payload,indent=2)+'\n',encoding='utf-8',newline='\n')
  return payload
 if __name__=='__main__':

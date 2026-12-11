@@ -297,4 +297,35 @@ class UpdateTests(unittest.TestCase):
 
 
 
+class ExternalStorageUpdateTests(unittest.TestCase):
+    def test_identity_bound_install_refuses_legacy_update_before_staging(self):
+        with tempfile.TemporaryDirectory() as directory,patch.object(u,'LIVE',Path(directory)):
+            write(Path(directory)/'etc/phoenix/disk.conf','DISK_TOKEN='+'a'*32+'\n')
+            with self.assertRaisesRegex(ValueError,'storage-aware'):u.check_storage_compatibility({})
+            with self.assertRaisesRegex(ValueError,'storage-aware'):u.check_storage_compatibility({'storage_policy':'identity-v1','files':{}})
+            required=['rootfs/usr/local/lib/phoenix_storage.py','rootfs/etc/phoenix/storage-resolve.sh','rootfs/usr/local/sbin/recording-disk','boot/alpine-init']
+            u.check_storage_compatibility({'storage_policy':'identity-v1','files':dict.fromkeys(required,{})})
+
+    def test_legacy_install_can_still_stage_legacy_update(self):
+        with tempfile.TemporaryDirectory() as directory,patch.object(u,'LIVE',Path(directory)):
+            write(Path(directory)/'etc/phoenix/disk.conf','DISK_MODEL=D\n')
+            u.check_storage_compatibility({})
+
+    def test_identity_uses_the_verified_mount_device(self):
+        values={'/sys/class/block/sdc/device/model':'USB Drive', '/sys/class/block/sdc/size':'10000000', '/sys/class/block/sdc1/size':'9990000'}
+        with patch.object(u,'STORAGE_DEVICE','/dev/sdc1'),patch.object(Path,'read_text',autospec=True,side_effect=lambda p:values[str(p).replace('\\','/')]):
+            self.assertEqual(u.identity(),{'model':'USBDrive','sectors':'10000000','partition':'9990000'})
+
+    def test_ram_remount_retains_external_device_selection(self):
+        with patch.object(u,'STORAGE_DEVICE','/dev/sdc1'),patch.object(u,'disk_root_running',return_value=False),patch.object(u.subprocess,'run') as command:
+            u.mount_after_stop()
+            self.assertEqual(command.call_args.args[0][-2],'/dev/sdc1')
+
+    def test_update_allowlist_includes_only_the_new_storage_helpers(self):
+        self.assertTrue(u.allowed('rootfs/usr/local/lib/phoenix_storage.py'))
+        self.assertTrue(u.allowed('rootfs/etc/phoenix/storage-resolve.sh'))
+        self.assertFalse(u.allowed('rootfs/etc/phoenix/disk.conf'))
+        self.assertFalse(u.allowed('rootfs/usr/local/lib/unrelated.py'))
+
+
 if __name__ == '__main__': unittest.main()

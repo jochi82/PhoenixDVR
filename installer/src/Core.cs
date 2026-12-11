@@ -64,7 +64,27 @@ namespace PhoenixSetup {
    return match.Success?match.Groups[1].Value.Trim():null;
   }
  }
+ public sealed class StorageDisk {
+  public string device,model,serial,transport;public long sectors;public bool xfs;
+  public override string ToString(){return String.Format("{0} — {1} — {2:0.0} GiB — {3}{4}",transport=="usb"?"External USB":"Internal SATA",model,sectors*512.0/1073741824,device,xfs?" (XFS)":" (needs preparation)");}
+ }
+ public static class StorageProtocol {
+  public static List<StorageDisk> Disks(Dictionary<string,object> evt){
+   if(!evt.ContainsKey("protocol_version")||Convert.ToInt32(evt["protocol_version"])!=1||!evt.ContainsKey("request_id")||!Regex.IsMatch(Convert.ToString(evt["request_id"]),@"^[0-9a-f]{32}$"))throw new IOException("Invalid storage selection request");
+   var disks=Json.Read<List<StorageDisk>>(Json.Write(evt["disks"]));var seen=new HashSet<string>();
+   if(disks==null||disks.Count==0)throw new IOException("No eligible Phoenix storage drive");
+   foreach(var d in disks)if(!Regex.IsMatch(d.device??"",@"^/dev/sd[a-z]$")||!seen.Add(d.device)||String.IsNullOrWhiteSpace(d.model)||(d.transport!="usb"&&d.transport!="sata")||d.sectors<134217728)throw new IOException("Invalid offered storage identity");
+   return disks;
+  }
+  public static string Reply(Dictionary<string,object> evt,string device,bool initialize=false,string confirmation=""){
+   var d=Disks(evt).Find(v=>v.device==device);if(d==null)throw new IOException("Storage was not offered");
+   if(initialize)throw new IOException("Drive formatting is not supported by this installer. Prepare the drive separately.");
+   if(!d.xfs)throw new IOException("Prepare this drive separately with an XFS first partition compatible with the DVR's Linux 4.1 kernel, then return to Ready to install.");
+   return Json.Write(new{request_id=Convert.ToString(evt["request_id"]),device=device,initialize=false,erase_confirmation=""});
+  }
+ }
  public static class RetryProtocol {
+  public static bool ResetsConfiguration(Dictionary<string,object> evt){string code=evt.ContainsKey("code")?Convert.ToString(evt["code"]):"";return code=="configuration"||code=="ready-to-install";}
   public static string Reply(Dictionary<string,object> evt,bool retry){
    if(!evt.ContainsKey("protocol_version")||Convert.ToInt32(evt["protocol_version"])!=1||!evt.ContainsKey("retry_id")||!Regex.IsMatch(Convert.ToString(evt["retry_id"]),@"^[0-9a-f]{16}$"))throw new IOException("Invalid repair checkpoint; no retry command sent");
    return "PHOENIX_RETRY "+Convert.ToBase64String(Encoding.UTF8.GetBytes(Json.Write(new{retry_id=Convert.ToString(evt["retry_id"]),retry=retry})));
@@ -135,7 +155,9 @@ namespace PhoenixSetup {
      int marker=line.IndexOf("PHOENIX_EVENT ",StringComparison.Ordinal);if(marker<0)continue;
      var evt=Json.Read<Dictionary<string,object>>(line.Substring(marker+14));string kind=Convert.ToString(evt["event"]);
      if(expectedSlots!=null&&BootSlots.VerifyReported(evt,expectedSlots))slotsVerified=true;
-     if(kind=="need-retry"){if(!slotsVerified||retry==null)throw new IOException("Retry requires the current app and verified firmware slots");raw.WriteLine("PHOENIX_EVENT "+Json.Write(evt));Line(RetryProtocol.Reply(evt,retry(evt)));if(evt.ContainsKey("code")&&Convert.ToString(evt["code"])=="configuration")sent=false;quiet.Restart();continue;}
+     if(kind=="need-storage"){if(!slotsVerified||!policySent||sent)throw new IOException("Untrusted storage selection request");string value=credentials(evt);if(value==null)throw new OperationCanceledException();Line("PHOENIX_STORAGE "+Convert.ToBase64String(Encoding.UTF8.GetBytes(value)));quiet.Restart();continue;}
+     if(kind=="need-retry"){if(!slotsVerified||retry==null)throw new IOException("Retry requires the current app and verified firmware slots");raw.WriteLine("PHOENIX_EVENT "+Json.Write(evt));Line(RetryProtocol.Reply(evt,retry(evt)));if(RetryProtocol.ResetsConfiguration(evt))sent=false;quiet.Restart();continue;}
+     if(kind=="terminal-access"&&!slotsVerified)throw new IOException("Terminal access requires verified running firmware slots");
      if(kind=="need-recovery-key"){if(!slotsVerified||recoveryKey==null||Convert.ToInt32(evt["protocol_version"])!=2)throw new IOException("Recovery access requires the updated app and verified running firmware slots");Line("PHOENIX_RECOVERY_KEY "+Convert.ToBase64String(Encoding.ASCII.GetBytes(recoveryKey())));continue;}
      if(kind=="need-policy"){
       if(policySent||sent||!slotsVerified)throw new IOException("Unexpected policy request or firmware slots not verified");
@@ -145,10 +167,11 @@ namespace PhoenixSetup {
      else if(kind=="need-config"){
       if(!policySent)throw new IOException("USB installer is out of date; prepare the updated payload before sending credentials");
       if(sent)throw new IOException("Repeated credentials request; stopped");if(!evt.ContainsKey("echo_disabled")||!Convert.ToBoolean(evt["echo_disabled"]))throw new IOException("Device did not disable serial echo; refusing secrets");PrivateInput=true;
-      string config=credentials(evt);if(config==null)throw new OperationCanceledException();
+      string config=credentials(evt)??Json.Write(new{cancel=true});
       Line("PHOENIX_CONFIG "+Convert.ToBase64String(Encoding.UTF8.GetBytes(config)));config=null;sent=true;
      }
      else {progress(evt);raw.WriteLine("PHOENIX_EVENT "+Json.Write(evt));}
+     if(kind=="stopped")throw new OperationCanceledException("Installer session stopped at your request");
      if(kind=="failed"){string message=Convert.ToString(evt["message"]);if(evt.ContainsKey("code")&&Convert.ToString(evt["code"])=="existing-installation")throw ExistingInstallationException.FromEvent(evt);throw new IOException(message);}
      if(kind=="complete"){if(!policySent||!sent)throw new IOException("Installer completion arrived before configuration was accepted");PrivateInput=false;return;}
     }
@@ -259,6 +282,12 @@ namespace PhoenixSetup {
  public sealed class RecoveryAccess {
   public bool ready;public string address,host_fingerprint,error;public int port;
   public bool Valid{get{System.Net.IPAddress parsed;return ready&&port==22&&System.Net.IPAddress.TryParse(address,out parsed)&&parsed.AddressFamily==System.Net.Sockets.AddressFamily.InterNetwork&&Regex.IsMatch(host_fingerprint??"",@"^SHA256:[A-Za-z0-9+/]+={0,2}$");}}
+  static string PowerShellQuote(string value){return "'"+value.Replace("'","''")+"'";}
+  public string PowerShellCommand(string keyPath){
+   if(!Valid||String.IsNullOrEmpty(keyPath)||keyPath.IndexOfAny(new[]{'\r','\n','\0'})>=0)throw new InvalidDataException("Verified SSH access and a valid private-key path are required");
+   string knownHosts=Path.Combine(Path.GetDirectoryName(keyPath),"terminal_known_hosts");
+   return "& ssh.exe -i "+PowerShellQuote(keyPath)+" -o IdentitiesOnly=yes -o KexAlgorithms=curve25519-sha256 -o StrictHostKeyChecking=ask -o "+PowerShellQuote("UserKnownHostsFile="+knownHosts)+" -p 22 "+PowerShellQuote("root@"+address);
+  }
   public string Instructions(string keyPath){if(!Valid)return "SSH is unavailable in the temporary environment. "+error;return "SSH to the temporary recovery environment (not the installed system):\r\nHost: "+address+"    Port: 22    User: root\r\nPrivate key: "+keyPath+"\r\nHost fingerprint: "+host_fingerprint+"\r\nVerify this fingerprint when SSH asks to trust the host.\r\nssh -i \""+keyPath+"\" -o KexAlgorithms=curve25519-sha256 -p 22 root@"+address+"\r\n\r\nHDD: /mnt/recording-disk (read-only). No existing files were replaced.\r\nKeep this app open if using the direct Ethernet cable. Close SSH before releasing access.";}
  }
  public sealed class ExistingInstallationException:IOException {
@@ -296,7 +325,7 @@ namespace PhoenixSetup {
    if(!full.StartsWith(prefix,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Payload traversal");return full;
   }
   public static PayloadManifest Validate(string bundle){
-   var m=Json.Read<PayloadManifest>(File.ReadAllText(System.IO.Path.Combine(bundle,"payload.json")));if(m.ProtocolVersion!=5)throw new InvalidDataException("USB payload is out of date. Prepare the complete current retry-capable USB payload.");if(m.Format!=1||m.Files==null||m.Files.Count<5)throw new InvalidDataException("Incomplete USB payload");
+   var m=Json.Read<PayloadManifest>(File.ReadAllText(System.IO.Path.Combine(bundle,"payload.json")));if(m.ProtocolVersion!=5&&m.ProtocolVersion!=6&&m.ProtocolVersion!=7)throw new InvalidDataException("USB payload is out of date. Prepare the complete current USB payload.");if(m.Format!=1||m.Files==null||m.Files.Count<5)throw new InvalidDataException("Incomplete USB payload");
    var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
    foreach(var f in m.Files){if(!seen.Add(f.Path))throw new InvalidDataException("Duplicate payload path");string path=Resolve(bundle,f.Path);if(!File.Exists(path)||new FileInfo(path).Length!=f.Bytes||Json.Sha(path)!=f.Sha256)throw new InvalidDataException("Payload checksum mismatch: "+f.Path);if(f.Bytes>=4294967295L)throw new InvalidDataException("File exceeds FAT32 limit");if(System.IO.Path.GetFileName(path)=="SHA256SUMS")RequireLfChecksums(File.ReadAllBytes(path));}
    return m;

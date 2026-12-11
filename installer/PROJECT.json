@@ -1,8 +1,8 @@
 {
   "project": "Phoenix Windows Device Setup",
-  "version": "2026.12.05-build36",
+  "version": "2026.12.11-build37",
   "implementation": "C# WinForms / .NET Framework; Python and shell target bootstrap",
-  "usb_protocol_version": 5,
+  "usb_protocol_version": 7,
   "firmware_slots": [
     0,
     1

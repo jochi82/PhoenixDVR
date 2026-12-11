@@ -9,6 +9,9 @@ import harvest
 import slots
 USB=Path('/mnt/phoenix-usb');DISK=Path('/mnt/recording-disk');STOCK_ROOT=Path('/mnt/phoenix-stock-root')
 SECRETS=[]
+TARGET=None
+STORAGE_RULES=None
+SESSION_PHASE='bootstrap'
 ETHERNET=os.environ.get('PHOENIX_ETHERNET_INSTALL')=='1'
 
 class ExistingInstallationError(ValueError):
@@ -18,7 +21,19 @@ class ExistingInstallationError(ValueError):
 class RecoverableError(OSError):
     pass
 
-def event(kind,**fields):print('PHOENIX_EVENT '+json.dumps(dict(event=kind,**fields)),flush=True)
+
+class ReadyRequested(ValueError):
+    pass
+
+def event(kind,**fields):
+    print('PHOENIX_EVENT '+json.dumps(dict(event=kind,**fields)),flush=True)
+    # HDMI never receives credential/configuration bodies or command output.
+    try:
+        import setup_display
+        message=fields.get('message',kind)
+        for secret in SECRETS: message=message.replace(secret,'[redacted]')
+        setup_display.report(kind,message)
+    except (OSError,ImportError): pass
 def run(*cmd,**kwargs):return subprocess.run(list(cmd),check=True,**kwargs)
 
 
@@ -32,6 +47,42 @@ def request_retry(code,message,**fields):
     if value.get('retry_id')!=request or not isinstance(value.get('retry'),bool):raise ValueError('Invalid retry decision')
     if not value['retry']:raise InterruptedError('Setup stopped by the user at a repair checkpoint')
     event('progress',message='Retrying '+code)
+
+
+def error_detail(error):
+    detail=type(error).__name__+': '+str(error)
+    for secret in SECRETS: detail=detail.replace(secret,'[redacted]')
+    return detail[:1200]
+
+
+def ready_target(package,usb_manifest):
+    """Restart only storage review, retaining verified RAM firmware and transport."""
+    global TARGET,SESSION_PHASE
+    while True:
+        SESSION_PHASE='storage-review'
+        try:
+            # A previous read-only mount must be released before a fresh scan.
+            rows=[r.split() for r in Path('/proc/mounts').read_text().splitlines()]
+            mounted=[r for r in rows if len(r)>=4 and r[1]==str(DISK)]
+            if mounted:
+                # The drive may have been unplugged/prepared elsewhere. Release
+                # only our recorded read-only mount; do not probe a replacement
+                # through the old device name or require its old UUID to return.
+                if len(mounted)!=1 or TARGET is None or mounted[0][0]!=TARGET['device'] or mounted[0][2]!='xfs' or 'ro' not in mounted[0][3].split(','):
+                    raise ValueError('Return the selected storage mount to read-only before restarting review')
+                run('umount',str(DISK))
+            TARGET=None
+            usbdev=ensure_usb(usb_manifest)
+            model=select_storage(usbdev,package);DISK.mkdir(parents=True,exist_ok=True)
+            verify_storage()
+            run('mount','-t','xfs','-o','ro,norecovery',TARGET['device'],str(DISK))
+            review_initial_target(restartable=True)
+            return model,check_space()
+        except InterruptedError:raise
+        except (ValueError,OSError,subprocess.SubprocessError) as error:
+            request_retry('ready-to-install',error_detail(error)+'\n\nSetup is paused in temporary Alpine; the PC connection is still active. '
+                          'Correct or reconnect the drive, then click Install Phoenix on the Ready to install page. '
+                          'Storage will be scanned and checked again. Blank drives must be prepared separately.',restartable=True,phase='storage-review')
 
 
 def retry_step(code,message,operation):
@@ -80,7 +131,7 @@ def locate_usb():
 def ensure_usb(expected_manifest):
     device=locate_usb()
     if harvest.sha(USB/'phoenix/SHA256SUMS')!=expected_manifest:raise RecoverableError('Reinsert the original prepared USB payload')
-    if device=='/dev/sda1':raise ValueError('USB occupies the internal-disk device')
+    if TARGET is not None and device[:-1]==TARGET['device'][:-1]:raise ValueError('Installer USB occupies the selected storage disk')
     return device
 
 
@@ -88,7 +139,9 @@ def require_readonly_disk():
     mounts=[line.split() for line in Path('/proc/mounts').read_text().splitlines()]
     record=next((fields for fields in mounts if len(fields)>=4 and fields[1]==str(DISK)),None)
     if record is None:raise RecoverableError('Mount the verified HDD read-only before retrying')
-    if record[0]!='/dev/sda1' or record[2]!='xfs':raise ValueError('Unexpected filesystem at the HDD mount')
+    expected=TARGET['device'] if TARGET is not None else '/dev/sda1'
+    if record[0]!=expected or record[2]!='xfs':raise ValueError('Unexpected filesystem at the HDD mount')
+    if TARGET is not None: verify_storage()
     if 'ro' not in record[3].split(','):raise RecoverableError('Return the HDD mount to read-only before retrying')
 
 
@@ -202,8 +255,11 @@ def receive_config(model,free):
             line=sys.stdin.readline(16384)
             if not line.startswith('PHOENIX_CONFIG '):raise ValueError('Expected approved installation configuration')
             try:
-                config=validate_config(json.loads(base64.b64decode(line[15:].strip(),validate=True)))
+                value=json.loads(base64.b64decode(line[15:].strip(),validate=True))
+                if value.get('cancel') is True:raise ReadyRequested('Configuration cancelled; return to Ready to install when you want to continue')
+                config=validate_config(value)
                 ZoneInfo(config['timezone'])
+            except ReadyRequested:raise
             except (ValueError,ZoneInfoNotFoundError):
                 line=None;config=None
                 request_retry('configuration','Configuration was not accepted. Check the hostname, IANA timezone, band plan, passwords and PC clock. Retry reopens configuration without restarting setup.')
@@ -213,12 +269,22 @@ def receive_config(model,free):
     finally:
         if attrs is not None:termios.tcsetattr(sys.stdin.fileno(),termios.TCSANOW,attrs)
 
-def check_disk(usbdev):
-    if usbdev=='/dev/sda1':raise ValueError('USB occupies sda1; internal-disk layout differs')
-    if not Path('/dev/sda1').is_block_device():raise RecoverableError('Internal HDD partition missing')
-    if Path('/sys/class/block/sda/removable').read_text().strip()!='0':raise ValueError('Internal disk is removable')
-    if '/ata' not in str(Path('/sys/class/block/sda/device').resolve()):raise ValueError('sda is not the expected SATA disk')
-    return Path('/sys/class/block/sda/device/model').read_text().strip()
+def verify_storage():
+    actual=STORAGE_RULES.probe(TARGET['device'])
+    if actual!={k:v for k,v in TARGET.items() if k!='token'}: raise ValueError('Selected storage identity changed')
+    return actual
+
+
+def select_storage(usbdev,package):
+    global TARGET,STORAGE_RULES
+    import storage
+    STORAGE_RULES=module('installation_storage',package/'project/source/boot/rootfs/usr/local/lib/phoenix_storage.py')
+    selected,_=storage.receive(usbdev,event,sys.stdin)
+    storage.recheck(selected,locate_usb())
+    TARGET=STORAGE_RULES.probe(selected['device']+'1');TARGET['token']=secrets.token_hex(16)
+    if TARGET['transport']!=selected['transport'] or TARGET['model']!=selected['model'] or TARGET['serial']!=selected['serial'] or TARGET['sectors']!=selected['sectors']:
+        raise ValueError('Selected storage changed during selection')
+    return TARGET['model']
 
 def check_initial_target(disk):
     disk=Path(disk)
@@ -227,13 +293,15 @@ def check_initial_target(disk):
         raise ExistingInstallationError('This box already has an installation.\n\nExisting HDD folders: '+', '.join(existing)+'.\n\nSetup is paused to protect your settings and recordings. No installed files were replaced.')
 
 
-def review_initial_target():
+def review_initial_target(restartable=False):
     while True:
         try:
             require_readonly_disk();check_initial_target(DISK);return
         except RecoverableError:
+            if restartable:raise
             request_retry('hdd-readonly','Return the verified HDD mount to read-only, close files on the HDD and Retry.')
         except ExistingInstallationError as error:
+            if restartable:raise
             request_retry('existing-installation',str(error)+'\n\nUse a maintenance shell to resolve the listed installation folders, return the HDD mount to read-only, then Retry. Existing folders are never removed or overwritten automatically.',access=maintenance_access())
 
 
@@ -283,6 +351,7 @@ def finish_committed(work,receipt,expected,usb_manifest,kernel_slot,root_slot):
 
 
 def main():
+    global SESSION_PHASE
     os.umask(0o077);os.chdir('/')
     if os.uname().release!='4.1.20-1.9' or os.uname().machine!='armv7l':raise ValueError('Unsupported kernel/architecture')
     cmdline=Path('/proc/cmdline').read_text()
@@ -296,10 +365,6 @@ def main():
         device=locate_usb();run('sha256sum','-c','phoenix/SHA256SUMS',cwd=USB,stdout=subprocess.DEVNULL);return device
     usbdev=retry_step('usb-checksums','USB files could not be verified. Check the USB connection and restore the correct prepared payload, then Retry. Checksums remain required.',verify_usb)
     usb_manifest=harvest.sha(USB/'phoenix/SHA256SUMS')
-    model=retry_step('hdd-unavailable','The internal HDD is unavailable. Check its availability, then Retry. No disk will be formatted.',lambda:check_disk(usbdev));DISK.mkdir(parents=True,exist_ok=True)
-    retry_step('hdd-mount','The HDD could not be mounted read-only. Close any shell or program holding the disk, then Retry.',lambda:run('mount','-t','xfs','-o','ro,norecovery','/dev/sda1',str(DISK)))
-    review_initial_target()
-    free=retry_step('hdd-space','Phoenix requires at least 20 GiB free. Free space using your maintenance shell, close files on the HDD, then Retry. The installer does not delete existing files.',check_space)
     # Work in RAM until firmware hashes are known and the operator approves HDD writes.
     package_root=Path('/var/lib/phoenix/package');package_root.mkdir()
     unpack(USB/'phoenix/clean-boot-package.tar.gz',package_root)
@@ -318,20 +383,37 @@ def main():
     module_hash=next((digest for digest,name in rows if name=='modules/nexus.ko'),None)
     if module_hash is None:raise ValueError('Selected Nexus module missing')
     slots.validate_module(found[module_hash],os.uname().release)
-    config=receive_config(model,free)
-    SECRETS.extend([config['root_password'],config['tvh_password']]+([config['wifi_password']] if config.get('wifi_password') else []))
-    public_key=Path('/var/lib/phoenix/operator.pub');public_key.write_text(config['authorized_key']+'\n');prepare.public_keys(public_key)
-    # Getpass is driven from validated values in RAM, never shell arguments or files.
-    run('date','-u','-s','@'+str(config['utc_seconds']),stdout=subprocess.DEVNULL)
-    event('progress',message='Configuring Ethernet')
-    retry_step('ethernet','Connect Ethernet to a network with DHCP and check the cable/router, then Retry. For direct Ethernet installation, retain the PC cable and reconnect the app if required.',configure_network)
-    # Reopen XFS normally only after the explicit GUI configuration approval.
-    retry_step('usb-missing','Reinsert the original prepared USB and close any shell using its mount, then Retry.',lambda:ensure_usb(usb_manifest))
-    retry_step('hdd-busy','The HDD is busy. Run cd /root in other DVR shells and close files on the HDD, then Retry.',lambda:run('umount',str(DISK)))
-    def writable_disk():
-        if check_disk(usbdev)!=model:raise ValueError('Internal HDD identity changed')
-        run('mount','-t','xfs','-o','rw,noatime','/dev/sda1',str(DISK))
-    retry_step('hdd-mount','The verified HDD could not be mounted for installation. Close other disk users, then Retry.',writable_disk)
+    try:
+        import setup_display
+        setup_display.start(package,rows,found,ignore_shas)
+    except Exception as error:
+        event('progress',message='Setup HDMI could not start; continuing over the PC connection ('+type(error).__name__+')')
+    event('progress',message='Configuring Ethernet in the temporary setup environment')
+    retry_step('ethernet','Connect Ethernet and check its cable/router, then Retry. Keep the saved PC connection for a direct Ethernet installation.',configure_network)
+    # The paired PC supplies its existing maintenance public key. Enable the
+    # RAM-only, key-only shell before storage checks can pause on a blank drive.
+    event('terminal-access',access=maintenance_access(),message='Temporary Alpine terminal access checked')
+    while True:
+        model,free=ready_target(package,usb_manifest)
+        try:
+            config=receive_config(model,free)
+            SECRETS.extend([config['root_password'],config['tvh_password']]+([config['wifi_password']] if config.get('wifi_password') else []))
+            public_key=Path('/var/lib/phoenix/operator.pub');public_key.write_text(config['authorized_key']+'\n');prepare.public_keys(public_key)
+            run('date','-u','-s','@'+str(config['utc_seconds']),stdout=subprocess.DEVNULL)
+            # Reopen XFS only after explicit configuration approval. A failed
+            # identity check here still returns to fresh read-only storage review.
+            retry_step('usb-missing','Reinsert the original prepared USB and close any shell using its mount, then Retry.',lambda:ensure_usb(usb_manifest))
+            retry_step('hdd-busy','The HDD is busy. Close other HDD users, then Retry.',lambda:run('umount',str(DISK)))
+            def writable_disk():
+                verify_storage()
+                run('mount','-t','xfs','-o','rw,noatime',TARGET['device'],str(DISK))
+            retry_step('hdd-mount','The verified HDD could not be mounted for installation. Close other disk users, then Retry.',writable_disk)
+            break
+        except InterruptedError:raise
+        except (ValueError,OSError,subprocess.SubprocessError) as error:
+            request_retry('ready-to-install',error_detail(error)+'\n\nThe RAM connection remains active. Click Install Phoenix to review storage and configuration again.',restartable=True,phase='configuration')
+            config=None;SECRETS.clear()
+    SESSION_PHASE='installation-writes'
     work=DISK/('phoenix-install-'+str(int(time.time()))+'-'+secrets.token_hex(4))
     work.mkdir(mode=0o700,exist_ok=False)
     # Move the package to HDD, keeping preparation below the RAM budget.
@@ -342,6 +424,7 @@ def main():
     authorized=public_key
     candidate=work/'candidate'
     args=SimpleNamespace(package=package,output=candidate,vendor_root=vendor/'runtime',fonts=vendor/'fonts',module=vendor/'modules/nexus.ko',authorized_key=authorized,validate_only=False,hostname=config['hostname'],band_plan=config['band_plan'],timezone=config['timezone'],allowed=None,tvh_user='admin',seed_port=19981,fresh_setup=True,ignore_target_shas=ignore_shas)
+    args.storage=dict(TARGET)
     answers=iter([config['root_password']]*2+[config['tvh_password']]*2)
     prepare.getpass.getpass=lambda prompt:next(answers)
     event('progress',message='Preparing the complete Phoenix system and private credentials')
@@ -350,39 +433,46 @@ def main():
     prepare.prepare(args);del answers;config.pop('root_password');config.pop('tvh_password')
     candidate_meta=candidate/'candidate.json';candidate_data=json.loads(candidate_meta.read_text());candidate_data['firmware_slots']=firmware_slots;candidate_meta.write_bytes((json.dumps(candidate_data,indent=2)+'\n').encode('utf-8'))
     activate=module('candidate_verifier',package/'activate.py');system,metadata=activate.verify(candidate)
-    expected=slots.render((package/'project/source/boot/hdd/boot.txt').read_text(),kernel_slot,root_slot).encode('ascii')
+    layout_rules=module('expected_storage_layout',package/'project/tools/render-device-config.py')
+    expected=slots.render(layout_rules.boot_template(TARGET['token']),kernel_slot,root_slot).encode('ascii')
     if (system/'boot/boot.txt').read_bytes()!=expected:raise ValueError('Prepared boot script differs from selected firmware slots')
     persistence=prepare.module('initial_persistence',package/'project/source/provision/persistence.py')
     # This is initial installation, not the existing-core activation path.
     if (DISK/'alpine-system').exists():raise ValueError('An installed core appeared; refusing cutover')
     event('progress',message='Committing verified system; retaining existing HDD files')
     retry_step('usb-missing','Reinsert the original prepared USB before committing Phoenix, then Retry.',lambda:ensure_usb(usb_manifest))
+    verify_storage()
     commit_initial(system,DISK,persistence)
+    SESSION_PHASE='committed'
     if write_wifi(DISK,config):event('progress',message='Wi-Fi settings saved for '+config['wifi_ssid'])
     if write_network(DISK,config):event('progress',message='Network settings saved')
     config.pop('wifi_password',None)
     receipt={'event':'complete','message':('Installation verified; HDD unmounted. Phoenix USB boot is configured.' if ETHERNET else 'Installation verified; HDD unmounted. Recapture BOLT to enable Phoenix boot.'),'package':metadata['package_id'],'ssh_host_fingerprint':metadata['ssh_host_fingerprint'],'hdd_model':model,'boot_trigger':'USB required','hardware_boot_test':'pending','ignore_sha_mismatches':ignore_shas}
     receipt['firmware_slots']=firmware_slots
+    receipt['storage']=dict(TARGET)
     # PhoenixSetup saves the boot entry on the PC and shows how to reach the box.
     receipt['boot_entry']=slots.name('b',kernel_slot,root_slot);receipt['boot_script']=expected.decode('ascii')
     receipt['hostname']=config['hostname'];receipt['network']=network_summary(config.get('network'))
     finish_committed(work,receipt,expected,usb_manifest,kernel_slot,root_slot)
 
 
-if __name__=='__main__':
+def run_session():
     try:main()
-    except BaseException as error:
-        # No password values or exception tracebacks are emitted on the wire.
-        detail=str(error)
-        for secret in SECRETS:detail=detail.replace(secret,'[redacted]')
-        if isinstance(error,ExistingInstallationError):
-            try:
-                import recovery
-                access=recovery.start(ETHERNET)
-            except Exception as access_error:
-                access={'ready':False,'error':'Recovery SSH unavailable: '+type(access_error).__name__}
-            event('failed',code='existing-installation',message=detail[:1000],access=access)
-        else:
-            boot_note=(' The USB installer boot hook is already selected; keep the box powered on for recovery, or remove USB for stock fallback.' if ETHERNET else '. STARTUP has not been changed.')
-            event('failed',message='Installer stopped: '+type(error).__name__+': '+detail[:1000]+boot_note)
-        raise SystemExit(1)
+    except InterruptedError:
+        event('stopped',message='Setup stopped at your request. Temporary Alpine remains powered on.')
+        return
+    except Exception as error:
+        # Keep the process and transport alive. Never replay writes or cutover
+        # after an unknown failure; leave the state available for inspection.
+        detail=error_detail(error)
+        try:
+            while True:
+                request_retry('installer-paused',detail+'\n\nThe RAM connection remains active. Setup phase: '+SESSION_PHASE+
+                              '. Inspect the drive and logs using the HDMI terminal or maintenance access. '
+                              'Installation writes and cutover will not be replayed. Use Stop setup only when you want to end this session.',
+                              restartable=False,phase=SESSION_PHASE)
+        except InterruptedError:
+            event('stopped',message='Setup stopped at your request. Temporary Alpine remains powered on.')
+
+
+if __name__=='__main__':run_session()

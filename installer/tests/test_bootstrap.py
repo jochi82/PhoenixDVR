@@ -40,7 +40,11 @@ class ConfigTests(unittest.TestCase):
   c=self.config();c['utc_seconds']=0
   with self.assertRaisesRegex(ValueError,'time'):stage2.validate_config(c)
  def test_usb_is_never_accepted_as_hdd(self):
-  with self.assertRaisesRegex(ValueError,'USB occupies'):stage2.check_disk('/dev/sda1')
+  with patch.object(stage2,'TARGET',{'device':'/dev/sdb1'}),patch.object(stage2,'locate_usb',return_value='/dev/sdb1'),patch.object(stage2.harvest,'sha',return_value='original'):
+   with self.assertRaisesRegex(ValueError,'selected storage disk'):stage2.ensure_usb('original')
+ def test_usb_can_be_sda_when_external_storage_is_a_different_disk(self):
+  with patch.object(stage2,'TARGET',{'device':'/dev/sdb1'}),patch.object(stage2,'locate_usb',return_value='/dev/sda1'),patch.object(stage2.harvest,'sha',return_value='original'):
+   self.assertEqual(stage2.ensure_usb('original'),'/dev/sda1')
  def test_oversized_key_refused(self):
   c=self.config();c['authorized_key']='x'*3000
   with self.assertRaisesRegex(ValueError,'public key'):stage2.validate_config(c)

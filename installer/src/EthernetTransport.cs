@@ -164,7 +164,19 @@ namespace PhoenixSetup {
    var d=device.GetAddressBytes();var h=host.GetAddressBytes();
    if(d[0]!=169||d[1]!=254||d[3]!=1||h[0]!=169||h[1]!=254||h[2]!=d[2]||h[3]!=2||!Regex.IsMatch(Secret??"",@"^[0-9a-f]{64}$")||!Regex.IsMatch(CidSha??"",@"^[0-9a-f]{64}$")||String.IsNullOrEmpty(AdapterId)||AdapterMac==null||AdapterMac.Length!=6||Review==null||!Review.Compatible||String.IsNullOrEmpty(SessionDirectory))throw new InvalidDataException("Saved installer identity or direct-link addresses are invalid");
   }
-  public void VerifyAdapter(EthernetAdapter adapter){Validate();if(!String.Equals(adapter.Id,AdapterId,StringComparison.OrdinalIgnoreCase)||BitConverter.ToString(adapter.Mac)!=BitConverter.ToString(AdapterMac))throw new IOException("Select the same PC Ethernet port used for this installation.");}
+  bool MatchesAdapter(EthernetAdapter adapter){return adapter!=null&&String.Equals(adapter.Id,AdapterId,StringComparison.OrdinalIgnoreCase)&&adapter.Mac!=null&&adapter.Mac.Length==6&&BitConverter.ToString(adapter.Mac)==BitConverter.ToString(AdapterMac);}
+  public void VerifyAdapter(EthernetAdapter adapter){Validate();if(!MatchesAdapter(adapter))throw new IOException("The selected PC adapter does not match this saved installation. Reconnect uses the recorded Ethernet port; check that the original adapter is available.");}
+  public EthernetAdapter ResolveAdapter(IEnumerable<EthernetAdapter> available){
+   Validate();EthernetAdapter match=null;bool sameId=false;
+   foreach(var candidate in available){
+    if(candidate!=null&&String.Equals(candidate.Id,AdapterId,StringComparison.OrdinalIgnoreCase))sameId=true;
+    if(!MatchesAdapter(candidate))continue;
+    if(match!=null)throw new IOException("More than one PC adapter matches the saved installation. Check the network adapters before reconnecting.");
+    match=candidate;
+   }
+   if(match==null)throw new IOException(sameId?"The saved PC Ethernet adapter is present, but its MAC address has changed. This saved installation cannot switch adapter identity automatically.":"The PC Ethernet adapter recorded for this installation is not available. Reconnect the original adapter, or choose the correct saved installation.");
+   return match;
+  }
   public void Save(string path){Validate();string temporary=path+".new";File.WriteAllText(temporary,Json.Write(this));if(File.Exists(path))File.Replace(temporary,path,null);else File.Move(temporary,path);}
   public static ResumeRecord Load(string path){var record=Json.Read<ResumeRecord>(File.ReadAllText(path));if(record==null)throw new InvalidDataException("Empty saved installer connection");record.Validate();return record;}
  }
@@ -218,7 +230,7 @@ namespace PhoenixSetup {
    usbMount=null;
    while((usbMount=FindUsbMount())==null){
     string help="We can't find the Phoenix USB stick in the DVR.\n\nPlug the prepared USB stick into the rear USB port, on the back of the DVR (not the front). Wait about 15 seconds, then press Try again.\n\nNothing on the DVR has been changed.";
-    if(retry==null||!retry(new Dictionary<string,object>{{"event","paused"},{"code","usb-missing"},{"message",help}}))throw new IOException("The Phoenix USB stick wasn't found in the DVR's rear USB port. Nothing was changed. Turn the DVR off, put the stick in the rear port, then start again from Connect the DVR.");
+    if(retry==null||!retry(new Dictionary<string,object>{{"event","paused"},{"code","usb-missing"},{"message",help}}))throw new IOException("The Phoenix USB stick wasn't found. This attempt stopped before changing the DVR. Insert the prepared stick after device discovery, then try again.");
     token.ThrowIfCancellationRequested();progress("Looking for the USB stick again…");
    }
    string route=BootSlots.Entry("b",Review.Kernel,Review.Rootfs),entry=BootSlots.Entry("i",Review.Kernel,Review.Rootfs),startup=BootSlots.Startup(Review.Kernel,Review.Rootfs);
@@ -283,11 +295,14 @@ namespace PhoenixSetup {
      }
      if(!stateVerified)throw new IOException("Installer identity was not verified");
      if(BootSlots.VerifyReported(evt,Review))slotsVerified=true;
-     if(kind=="need-retry"){if(!slotsVerified||retry==null)throw new IOException("Repair checkpoint requires the current app and verified slots");File.AppendAllText(Path.Combine(folder,"installer-events.log"),Json.Write(evt)+Environment.NewLine);Send(wire,RetryProtocol.Reply(evt,retry(evt)));if(evt.ContainsKey("code")&&Convert.ToString(evt["code"])=="configuration")configured=false;continue;}
+     if(kind=="terminal-access"&&!slotsVerified)throw new IOException("Terminal access requires verified running firmware slots");
+     if(kind=="need-storage"){if(!slotsVerified||!policy||configured)throw new IOException("Untrusted storage selection request");string value=configuration(evt);if(value==null)throw new OperationCanceledException();Send(wire,"PHOENIX_STORAGE "+Convert.ToBase64String(Encoding.UTF8.GetBytes(value)));continue;}
+     if(kind=="need-retry"){if(!slotsVerified||retry==null)throw new IOException("Repair checkpoint requires the current app and verified slots");File.AppendAllText(Path.Combine(folder,"installer-events.log"),Json.Write(evt)+Environment.NewLine);Send(wire,RetryProtocol.Reply(evt,retry(evt)));if(RetryProtocol.ResetsConfiguration(evt))configured=false;continue;}
      if(kind=="need-policy"){if(!slotsVerified||policy||configured||Convert.ToInt32(evt["protocol_version"])!=2)throw new IOException("Incompatible installer policy request or running slots not verified");Send(wire,"PHOENIX_POLICY "+Convert.ToBase64String(Encoding.UTF8.GetBytes(Json.Write(new{ignore_sha_mismatches=saved.IgnoreHashes}))));policy=true;}
      else if(kind=="need-recovery-key"){if(!slotsVerified||recoveryKey==null||Convert.ToInt32(evt["protocol_version"])!=2)throw new IOException("Recovery access requires verified running firmware slots");Send(wire,"PHOENIX_RECOVERY_KEY "+Convert.ToBase64String(Encoding.ASCII.GetBytes(recoveryKey())));}
-     else if(kind=="need-config"){if(!policy||configured||!evt.ContainsKey("echo_disabled")||!Convert.ToBoolean(evt["echo_disabled"]))throw new IOException("Untrusted configuration request");string value=configuration(evt);if(value==null)throw new OperationCanceledException();Send(wire,"PHOENIX_CONFIG "+Convert.ToBase64String(Encoding.UTF8.GetBytes(value)));value=null;configured=true;}
+     else if(kind=="need-config"){if(!policy||configured||!evt.ContainsKey("echo_disabled")||!Convert.ToBoolean(evt["echo_disabled"]))throw new IOException("Untrusted configuration request");string value=configuration(evt)??Json.Write(new{cancel=true});Send(wire,"PHOENIX_CONFIG "+Convert.ToBase64String(Encoding.UTF8.GetBytes(value)));value=null;configured=true;}
      else{File.AppendAllText(Path.Combine(folder,"installer-events.log"),Json.Write(evt)+Environment.NewLine);events(evt);}
+     if(kind=="stopped"){saved.State="stopped";saved.Save(resumePath);throw new OperationCanceledException("Installer session stopped at your request");}
      if(kind=="failed"){saved.State="stopped";saved.Save(resumePath);string message=Convert.ToString(evt["message"]);if(evt.ContainsKey("code")&&Convert.ToString(evt["code"])=="existing-installation")throw ExistingInstallationException.FromEvent(evt);throw new IOException(message);}
      if(kind=="complete"){if(!slotsVerified||!policy||!configured)throw new IOException("Unexpected installer completion");saved.State="complete";saved.Save(resumePath);return;}
     }

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import time
@@ -220,7 +221,7 @@ def main():
     parser.add_argument('--disk',type=Path,default=DISK)
     args=parser.parse_args()
     mounts=Path('/proc/mounts').read_text().splitlines()
-    if not any(v.split()[:3]==['/dev/sda1',str(args.disk),'xfs'] for v in mounts):
+    if not any(len(v.split())>=3 and re.fullmatch('/dev/sd[a-z]1',v.split()[0]) and v.split()[1:3]==[str(args.disk),'xfs'] for v in mounts):
         raise ValueError('The verified HDD must be mounted')
     print('PERSISTENT_SETTINGS_READY',initialize(args.data,args.disk))
 

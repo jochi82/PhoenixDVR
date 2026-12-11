@@ -15,6 +15,15 @@ BASH=find_bash()
 
 @unittest.skipUnless(BASH,'Bash required for boot-mode integration test')
 class DiagnosticModeTests(unittest.TestCase):
+ def test_stage1_copies_local_keyboard_dependency_into_ram(self):
+  source=(ROOT/'bootstrap/stage1.sh').read_text()
+  command=next(line for line in source.splitlines() if line.startswith('"$BB" cp "$USB/phoenix/stage2.py"'))
+  with tempfile.TemporaryDirectory() as d:
+   work=pathlib.Path(d);ram=work/'ram';usb=work/'usb';(ram/'var/lib/phoenix').mkdir(parents=True);(usb/'phoenix').mkdir(parents=True)
+   for path in (ROOT/'bootstrap').glob('*.py'):shutil.copyfile(path,usb/'phoenix'/path.name)
+   shim=work/'busybox';shim.write_text('#!/bin/sh\nexec "$@"\n');shim.chmod(0o755)
+   subprocess.run([BASH,'-c',command],env=dict(os.environ,BB=str(shim),ROOT=str(ram),USB=str(usb)),check=True)
+   self.assertEqual((ram/'var/lib/phoenix/local_keyboard.py').read_bytes(),(ROOT/'bootstrap/local_keyboard.py').read_bytes())
  def select(self,diagnostic,network,uart=False):
   source=(ROOT/'bootstrap/stage1.sh').read_text()
   block=source[source.index('"$BB" cat > "$ROOT/etc/inittab"'):source.index('"$BB" umount "$USB"')]

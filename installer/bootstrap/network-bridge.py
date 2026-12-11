@@ -4,7 +4,7 @@
 Disconnecting never closes the installer's input. Credentials are passed straight
 to its pipe; only status events and input-accepted flags are retained in RAM.
 """
-import hashlib,hmac,ipaddress,json,os,socket,subprocess,sys,threading,time
+import base64,hashlib,hmac,ipaddress,json,os,secrets,socket,subprocess,sys,threading,time
 from pathlib import Path
 
 
@@ -23,12 +23,13 @@ def validate_config(value):
 
 
 class InstallerSession:
-    requests={'need-policy':b'PHOENIX_POLICY ', 'need-config':b'PHOENIX_CONFIG ', 'need-recovery-key':b'PHOENIX_RECOVERY_KEY ', 'need-retry':b'PHOENIX_RETRY '}
+    requests={'need-policy':b'PHOENIX_POLICY ', 'need-config':b'PHOENIX_CONFIG ', 'need-recovery-key':b'PHOENIX_RECOVERY_KEY ', 'need-retry':b'PHOENIX_RETRY ', 'need-storage':b'PHOENIX_STORAGE '}
 
     def __init__(self,root,cid):
         self.root=root;self.cid=cid;self.lock=threading.RLock()
         self.child=None;self.events=[];self.sequence=0;self.pending=None
         self.policy=False;self.configured=False;self.finished=False;self.terminal=False;self.slots={}
+        self.process_failed=False
 
     def start(self):
         with self.lock:
@@ -39,14 +40,18 @@ class InstallerSession:
 
     def record(self,event):
         with self.lock:
+            if event.get('event')=='failed':
+                self.process_failed=True
+                event=dict(event,event='need-retry',protocol_version=1,retry_id=secrets.token_hex(8),code='installer-paused',restartable=False,
+                           message=event.get('message','Installer process stopped')+'\n\nThe temporary Alpine connection remains active. Inspect the logs; no installer process will be restarted automatically.')
             if 'kernel_slot' in event and 'root_slot' in event:self.slots={k:event[k] for k in ('kernel_slot','root_slot')}
             if event.get('event') in self.requests:
-                if event.get('event')=='need-retry' and event.get('code')=='configuration':self.configured=False
+                if event.get('event')=='need-retry' and event.get('code') in ('configuration','ready-to-install'):self.configured=False
                 self.sequence+=1;self.pending=(self.sequence,event)
             else:
                 self.sequence+=1;self.events.append((self.sequence,event))
                 self.events=self.events[-1024:]
-                if event.get('event') in ('complete','failed'):self.terminal=True
+                if event.get('event') in ('complete','stopped'):self.terminal=True
 
     def drain(self):
         try:
@@ -58,8 +63,9 @@ class InstallerSession:
             self.child.wait()
         finally:
             with self.lock:
-                if not self.terminal:self.record({'event':'failed','message':'Installer process stopped. Reconnect to review status; do not restart installation over a partial system.'})
-                self.finished=True;self.pending=None
+                if not self.terminal and (self.pending is None or self.pending[1].get('code')!='installer-paused'):
+                    self.record({'event':'failed','message':'Installer process stopped. Inspect the partial state before taking further action.'})
+                self.finished=True
                 self.child.stdin.close();self.child.stdout.close()
 
     def state(self):
@@ -69,7 +75,15 @@ class InstallerSession:
 
     def submit(self,line):
         with self.lock:
-            if self.finished or self.pending is None:return
+            if self.pending is None:return
+            if self.finished or self.process_failed:
+                try:
+                    if not line.startswith(b'PHOENIX_RETRY ') or len(line)>2048:return
+                    value=json.loads(base64.b64decode(line[14:].strip(),validate=True))
+                    if value.get('retry_id')!=self.pending[1].get('retry_id') or value.get('retry') is not False:return
+                except (ValueError,TypeError):return
+                self.pending=None;self.record({'event':'stopped','message':'RAM installer connection stopped at your request.'})
+                return
             kind=self.pending[1]['event']
             if not line.startswith(self.requests[kind]) or not line.endswith(b'\n') or len(line)>32768:return
             self.child.stdin.write(line);self.child.stdin.flush()
@@ -117,7 +131,7 @@ def serve_connection(connection,config,session):
                 stream.write(event_bytes(event));cursor=seq
             if pending and pending[0]!=pending_sent:
                 stream.write(event_bytes(pending[1]));pending_sent=pending[0]
-            if finished:break
+            if finished and session.terminal:break
             if time.monotonic()-heartbeat>=10:
                 stream.write(event_bytes({'event':'connection-alive'}));heartbeat=time.monotonic()
             stopped.wait(.05)

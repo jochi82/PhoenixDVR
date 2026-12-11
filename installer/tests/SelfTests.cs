@@ -17,7 +17,45 @@ namespace PhoenixSetup {
   static void Assert(bool value){if(!value)throw new Exception("Assertion failed");}
   static void Reject(Action action){try{action();}catch(InvalidDataException){return;}catch(IOException){return;}throw new Exception("Unsafe operation was accepted");}
   public static int Run(){
+   Test("Storage requires a prepared offered drive and refuses erase requests",()=>{var evt=Json.Read<Dictionary<string,object>>("{\"protocol_version\":1,\"request_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"disks\":[{\"device\":\"/dev/sdb\",\"model\":\"External\",\"transport\":\"usb\",\"sectors\":134217728,\"xfs\":true}]}");Assert(StorageProtocol.Reply(evt,"/dev/sdb",false,"").Contains("/dev/sdb"));Reject(()=>StorageProtocol.Reply(evt,"/dev/sda",false,""));Reject(()=>StorageProtocol.Reply(evt,"/dev/sdb",true,"ERASE /dev/sda"));Reject(()=>StorageProtocol.Reply(evt,"/dev/sdb",true,"ERASE /dev/sdb"));});
    UpdateTests.Run(Test,Assert);
+   Test("Storage dialog has no erase controls and enables only prepared drives",()=>{
+    var evt=Json.Read<Dictionary<string,object>>("{\"protocol_version\":1,\"request_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"can_initialize\":true,\"disks\":[{\"device\":\"/dev/sdb\",\"model\":\"Blank\",\"transport\":\"usb\",\"sectors\":134217728,\"xfs\":false},{\"device\":\"/dev/sdc\",\"model\":\"Prepared\",\"transport\":\"sata\",\"sectors\":134217728,\"xfs\":true}]}");
+    using(var dialog=new StorageDialog(evt)){
+     var panel=dialog.Controls[0];System.Windows.Forms.ComboBox drives=null;System.Windows.Forms.Button use=null;
+     foreach(System.Windows.Forms.Control control in panel.Controls){Assert(!(control is System.Windows.Forms.CheckBox)&&!(control is System.Windows.Forms.TextBox));if(control is System.Windows.Forms.ComboBox)drives=(System.Windows.Forms.ComboBox)control;foreach(System.Windows.Forms.Control child in control.Controls)if(child.Text=="Use selected drive")use=(System.Windows.Forms.Button)child;}
+     Assert(drives!=null&&use!=null&&!use.Enabled);drives.SelectedIndex=0;Assert(!use.Enabled);Reject(()=>StorageProtocol.Reply(evt,"/dev/sdb"));drives.SelectedIndex=1;Assert(use.Enabled);Assert(StorageProtocol.Reply(evt,"/dev/sdc").Contains("\"initialize\":false"));
+    }
+   });
+   Test("Temporary Alpine terminal details arrive before storage selection without ending monitoring",()=>{
+    string folder=Path.Combine(Path.GetTempPath(),"phoenix-terminal-"+Guid.NewGuid().ToString("N"));var wire=new FakeWire();bool offered=false;
+    wire.Reads.Enqueue("PHOENIX_EVENT {\"event\":\"progress\",\"kernel_slot\":0,\"root_slot\":0}\nPHOENIX_EVENT {\"event\":\"need-policy\",\"protocol_version\":2}\nPHOENIX_EVENT {\"event\":\"need-recovery-key\",\"protocol_version\":2}\nPHOENIX_EVENT {\"event\":\"terminal-access\",\"access\":{\"ready\":true,\"address\":\"169.254.3.1\",\"port\":22,\"host_fingerprint\":\"SHA256:QUJD\"}}\nPHOENIX_EVENT {\"event\":\"need-config\",\"echo_disabled\":true}\nPHOENIX_EVENT {\"event\":\"complete\"}\n");
+    try{using(var link=new SerialLink(wire,s=>{},folder,System.Threading.CancellationToken.None))link.MonitorInstaller(evt=>{Assert(offered);return "{}";},evt=>{if(Convert.ToString(evt["event"])=="terminal-access"){offered=Json.Read<RecoveryAccess>(Json.Write(evt["access"])).Valid;Assert(!wire.Closed);}},false,()=>"ssh-ed25519 QUJD fixture",new DeviceReview{Kernel="0",Rootfs="0"});Assert(offered&&wire.Writes.Count==3);}finally{Directory.Delete(folder,true);}
+   });
+   Test("Terminal commands quote PowerShell paths and retain SSH trust checks",()=>{
+    var access=new RecoveryAccess{ready=true,address="169.254.3.1",port=22,host_fingerprint="SHA256:QUJD"};
+    string key=Path.Combine(Path.GetTempPath(),"Owner's $(throw 'unsafe')","maintenance_ed25519");string command=access.PowerShellCommand(key);
+    Assert(command.Contains("Owner''s $(throw ''unsafe'')")&&command.Contains("StrictHostKeyChecking=ask")&&command.Contains("IdentitiesOnly=yes")&&command.Contains("terminal_known_hosts")&&command.EndsWith("'root@169.254.3.1'"));
+    Reject(()=>access.PowerShellCommand(key+"\n"));access.address="1.2.3.4;bad";Reject(()=>access.PowerShellCommand(key));access.address="169.254.3.1";access.ready=false;Reject(()=>access.PowerShellCommand(key));
+   });
+   Test("Terminal dialog offers confirmed SSH only with its original key and always explains HDMI",()=>{
+    string key=Path.GetTempFileName();var access=new RecoveryAccess{ready=true,address="169.254.3.1",port=22,host_fingerprint="SHA256:QUJD"};
+    try{
+     using(var dialog=new TerminalDialog(null,key))Assert(!dialog.CopyCommand.Enabled&&dialog.Details.Text.Contains("press F2")&&!dialog.Details.Text.Contains("& ssh.exe"));
+     using(var dialog=new TerminalDialog(access,key))Assert(dialog.CopyCommand.Enabled&&dialog.Details.Text.Contains(access.host_fingerprint)&&dialog.Details.Text.Contains(access.PowerShellCommand(key)));
+     File.Delete(key);using(var dialog=new TerminalDialog(access,key))Assert(!dialog.CopyCommand.Enabled&&!dialog.Details.Text.Contains("& ssh.exe"));
+    }finally{if(File.Exists(key))File.Delete(key);}
+   });
+   Test("Ready checkpoint clears configuration but preserves the installer transport",()=>{
+    string folder=Path.Combine(Path.GetTempPath(),"phoenix-ready-"+Guid.NewGuid().ToString("N"));var wire=new FakeWire();int configured=0,storage=0,ready=0;
+    wire.Reads.Enqueue("PHOENIX_EVENT {\"event\":\"need-policy\",\"protocol_version\":2}\nPHOENIX_EVENT {\"event\":\"need-config\",\"echo_disabled\":true}\nPHOENIX_EVENT {\"event\":\"need-retry\",\"protocol_version\":1,\"retry_id\":\"aaaaaaaaaaaaaaaa\",\"code\":\"ready-to-install\",\"message\":\"No serial\",\"restartable\":true}\nPHOENIX_EVENT {\"event\":\"need-storage\"}\nPHOENIX_EVENT {\"event\":\"need-config\",\"echo_disabled\":true}\nPHOENIX_EVENT {\"event\":\"complete\"}\n");
+    try{using(var link=new SerialLink(wire,s=>{},folder,System.Threading.CancellationToken.None))link.MonitorInstaller(evt=>{if(Convert.ToString(evt["event"])=="need-storage")storage++;else configured++;return "{}";},evt=>{},false,null,null,evt=>{ready++;Assert(!wire.Closed);return true;});Assert(configured==2&&storage==1&&ready==1);foreach(string value in wire.Writes)Assert(!value.Contains("batch -fatfs"));}finally{Directory.Delete(folder,true);}
+   });
+   Test("Explicit stop at a repair checkpoint closes monitoring as cancellation",()=>{
+    string folder=Path.Combine(Path.GetTempPath(),"phoenix-stop-"+Guid.NewGuid().ToString("N"));var wire=new FakeWire();bool stopped=false;
+    wire.Reads.Enqueue("PHOENIX_EVENT {\"event\":\"need-retry\",\"protocol_version\":1,\"retry_id\":\"aaaaaaaaaaaaaaaa\",\"code\":\"ready-to-install\"}\nPHOENIX_EVENT {\"event\":\"stopped\"}\n");
+    try{using(var link=new SerialLink(wire,s=>{},folder,System.Threading.CancellationToken.None)){try{link.MonitorInstaller(evt=>"{}",evt=>{},false,null,null,evt=>false);}catch(OperationCanceledException){stopped=true;}}Assert(stopped&&wire.Writes.Count==1&&wire.Writes[0].StartsWith("PHOENIX_RETRY "));}finally{Directory.Delete(folder,true);}
+   });
    UsbDiscoveryTests.Run(Test,Assert);
    Test("Wi-Fi details follow the DVR's rules",()=>{
     Assert(ConfigDialog.CheckWifi("Home Net","pa ss word")==null);Assert(ConfigDialog.CheckWifi("Cafe","")==null);Assert(ConfigDialog.CheckWifi("Home",new string('a',64))==null);
@@ -40,6 +78,12 @@ namespace PhoenixSetup {
    Test("Saved reconnect identity survives reopen and rejects another port",()=>{
     string folder=Path.Combine(Path.GetTempPath(),"phoenix-resume-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(folder);
     try{var saved=new ResumeRecord{DeviceAddress="169.254.3.1",HostAddress="169.254.3.2",Secret=new string('a',64),CidSha=new string('b',64),AdapterId="test-adapter",AdapterMac=new byte[]{1,2,3,4,5,6},Review=new DeviceReview{Identity="BCM97252SSV",Kernel="0",Rootfs="1"},SessionDirectory=folder,State="handoff"};string path=Path.Combine(folder,"resume.json");saved.Save(path);var loaded=ResumeRecord.Load(path);Assert(loaded.Secret==saved.Secret&&loaded.Review.Rootfs=="1");loaded.VerifyAdapter(new EthernetAdapter{Id="test-adapter",Mac=saved.AdapterMac});Reject(()=>loaded.VerifyAdapter(new EthernetAdapter{Id="other",Mac=saved.AdapterMac}));loaded.HostAddress="192.0.2.2";Reject(()=>loaded.Validate());loaded.HostAddress=saved.HostAddress;loaded.State="complete";loaded.Save(path);Assert(ResumeRecord.Load(path).State=="complete");}finally{Directory.Delete(folder,true);}
+   });
+   Test("Reconnect resolves the saved port regardless of default selection or renamed adapter",()=>{
+    var saved=new ResumeRecord{DeviceAddress="169.254.3.1",HostAddress="169.254.3.2",Secret=new string('a',64),CidSha=new string('b',64),AdapterId="test-adapter",AdapterMac=new byte[]{1,2,3,4,5,6},Review=new DeviceReview{Identity="BCM97252SSV",Kernel="0",Rootfs="1"},SessionDirectory=Path.GetTempPath(),State="handoff"};
+    var other=new EthernetAdapter{Id="other",Mac=saved.AdapterMac};var original=new EthernetAdapter{Id="TEST-ADAPTER",Mac=(byte[])saved.AdapterMac.Clone(),Name="Renamed Ethernet",Index=99,Up=false};
+    Assert(Object.ReferenceEquals(saved.ResolveAdapter(new[]{other,original}),original));Assert(Object.ReferenceEquals(saved.ResolveAdapter(new[]{original,other}),original));saved.VerifyAdapter(original);
+    Reject(()=>saved.ResolveAdapter(new[]{other}));Reject(()=>saved.ResolveAdapter(new[]{new EthernetAdapter{Id=saved.AdapterId,Mac=new byte[]{6,5,4,3,2,1}}}));Reject(()=>saved.ResolveAdapter(new[]{original,original}));Reject(()=>saved.VerifyAdapter(null));
    });
    Test("Reconnected server must match saved CID and running slots",()=>{
     var saved=new ResumeRecord{CidSha=new string('a',64),Review=new DeviceReview{Kernel="1",Rootfs="0"}};

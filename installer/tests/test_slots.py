@@ -20,7 +20,7 @@ class SlotTests(unittest.TestCase):
  def test_all_boot_entries_preserve_selected_pair_and_single_shell_argument(self):
   with tempfile.TemporaryDirectory() as d:
    root=Path(d);package,_=test_payload.PayloadTests().fixture(root);out=root/'out'
-   manifest=test_payload.builder.build(package,out,minimal=False);self.assertEqual(manifest['ProtocolVersion'],5)
+   manifest=test_payload.builder.build(package,out,minimal=False);self.assertEqual(manifest['ProtocolVersion'],7)
    for k in (0,1):
     for r in (0,1):
      for prefix in ('i','b','d','u'):

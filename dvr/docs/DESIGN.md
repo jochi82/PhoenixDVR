@@ -1,5 +1,21 @@
 # Runtime design
 
+New installations can place the entire system and persistent store on internal
+SATA or external USB storage. The installer records the XFS UUID, transport,
+model, serial, sizes and a random installation token. Early boot searches XFS
+first partitions read-only without replay, matches the token, then checks the
+recorded geometry and serial before writing. Duplicate matches stop boot. The
+runtime storage service and update worker verify the mounted device against the
+recorded policy, independent of Linux disk letters. Legacy policies continue to
+require `/dev/sda1`. The existing boot stick remains required in its boot port;
+external storage uses the other USB port. BOLT enumeration, USB storage through
+reboot/update/shutdown and power-loss behavior need hardware acceptance.
+
+The Windows installer's RAM bootstrap also supports explicit replacement-drive
+preparation and an optional HDMI setup display before storage selection. See its
+storage and setup-display design for erase safeguards and the opt-in USB keyboard
+debug shell. These features do not change installed tuner or playback behavior.
+
 The ARM tuner manager discovers services using PAT/PMT data rather than compiled
 regional channel lists. On-device band sweeps discover multiplex frequencies;
 capacity checks gate playlist publication before Tvheadend discovery and mapping.

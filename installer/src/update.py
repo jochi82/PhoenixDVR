@@ -66,7 +66,8 @@ def allowed(name):
     if name.startswith('data/nexus-tuner-manager/'):
         return name.removeprefix('data/nexus-tuner-manager/') in MANAGER
     if name in {'data/phoenix/persistence.py', 'data/phoenix/update.py', 'data/phoenix/update-public-key.json', 'data/phoenix/tvheadend/setup.py',
-                'data/phoenix/tvheadend/channel-icons.tsv', 'boot/alpine-init'}:
+                'data/phoenix/tvheadend/channel-icons.tsv', 'boot/alpine-init',
+                'rootfs/usr/local/lib/phoenix_storage.py', 'rootfs/etc/phoenix/storage-resolve.sh'}:
         return True
     if name.startswith('data/nexus-loader-test-v1/opt/frontend/'):
         return name.rsplit('/', 1)[-1] in {'mkindex', 'phoenix-player', 'player-controls.so', 'player-status.so', 'player-livefile.so'} and len(parts) == 5
@@ -140,13 +141,20 @@ def exchange(left, right):
     if result: raise OSError(ctypes.get_errno(), 'Atomic core exchange unavailable')
 
 
+STORAGE_DEVICE = '/dev/sda1'  # Legacy fallback until environment() verifies the live mount.
+
+
 def identity():
-    return {'model': ''.join(Path('/sys/class/block/sda/device/model').read_text().split()),
-            'sectors': Path('/sys/class/block/sda/size').read_text().strip(),
-            'partition': Path('/sys/class/block/sda1/size').read_text().strip()}
+    name=Path(STORAGE_DEVICE).name
+    if not re.fullmatch('sd[a-z]1',name): raise ValueError('Unsupported storage device')
+    node=Path('/sys/class/block')/name[:-1]
+    return {'model': ''.join((node/'device/model').read_text().split()),
+            'sectors': (node/'size').read_text().strip(),
+            'partition': (Path('/sys/class/block')/name/'size').read_text().strip()}
 
 
 def environment():
+    global STORAGE_DEVICE
     if os.geteuid() != 0 or platform.machine() != 'armv7l' or platform.release() != '4.1.20-1.9':
         raise ValueError('Requires the supported Phoenix ARM kernel as root')
     if 'bmem=768m@1279m bmem=970m@2099m' not in Path('/proc/cmdline').read_text():
@@ -154,8 +162,10 @@ def environment():
     if Path('/etc/alpine-release').read_text().strip() != '3.24.3':
         raise ValueError('Unsupported installed Alpine base')
     mounts = [line.split() for line in Path('/proc/mounts').read_text().splitlines()]
-    if not any(row[:3] == ['/dev/sda1', str(DISK), 'xfs'] and 'rw' in row[3].split(',') for row in mounts):
+    records=[row for row in mounts if len(row)>=4 and row[1:3]==[str(DISK),'xfs'] and 'rw' in row[3].split(',')]
+    if len(records)!=1 or not re.fullmatch('/dev/sd[a-z]1',records[0][0]):
         raise ValueError('Expected writable recording HDD is not mounted')
+    STORAGE_DEVICE=records[0][0]
     if ACTIVE.is_symlink() or STORE.is_symlink() or (STORE/'recordings').is_symlink():
         raise ValueError('Unexpected storage links')
     if (ACTIVE/'storage-id.txt').read_text().strip() != 'ALPINE_HDD_SYSTEM_V1' or (STORE/'storage-id.txt').read_text().strip() != 'ALPINE_RECORDING_DISK_V1':
@@ -167,9 +177,19 @@ def environment():
     for line in Path('/etc/phoenix/disk.conf').read_text().splitlines():
         if '=' in line:
             name, value = line.split('=', 1)
-            policy[name] = shlex.split(value)[0]
+            words=shlex.split(value);policy[name] = words[0] if words else ''
     if actual != {'model': policy.get('DISK_MODEL'), 'sectors': policy.get('DISK_SECTORS'), 'partition': policy.get('PART_SECTORS')}:
         raise ValueError('HDD differs from the installation disk policy')
+    if 'DISK_UUID' in policy:
+        with Path(STORAGE_DEVICE).open('rb',buffering=0) as stream: header=stream.read(64)
+        if header[:4]!=b'XFSB' or header[32:48].hex()!=policy['DISK_UUID']: raise ValueError('Storage filesystem identity differs')
+        node=Path('/sys/class/block')/Path(STORAGE_DEVICE).name[:-1]
+        physical=str((node/'device').resolve())
+        transport='usb' if '/usb' in physical else 'sata' if '/ata' in physical else ''
+        serial=node/'device/serial';serial=''.join(serial.read_text().split()) if serial.is_file() else ''
+        if transport!=policy.get('DISK_TRANSPORT') or serial!=policy.get('DISK_SERIAL'): raise ValueError('Storage physical identity differs')
+        if (ACTIVE/'storage-token.txt').read_text().strip()!=policy.get('DISK_TOKEN'): raise ValueError('Storage installation token differs')
+    elif STORAGE_DEVICE!='/dev/sda1': raise ValueError('Legacy storage policy requires sda1')
     if not os.path.samefile('/data', ACTIVE/'data'):
         raise ValueError('Updates require the running installed core, not temporary installation/recovery Linux')
     return actual
@@ -308,7 +328,7 @@ def disk_root_running():
 def mount_after_stop():
     # data-stop retains this mount when it also backs the live root.
     if not disk_root_running():
-        subprocess.run(['mount', '-t', 'xfs', '-o', 'rw,noatime', '/dev/sda1', str(DISK)], check=True)
+        subprocess.run(['mount', '-t', 'xfs', '-o', 'rw,noatime', STORAGE_DEVICE, str(DISK)], check=True)
 
 
 def reboot_after_apply():
@@ -322,12 +342,22 @@ def reboot_after_apply():
         os.execv('/sbin/reboot', ['reboot', '-f'])
 
 
+def check_storage_compatibility(manifest):
+    policy=LIVE/'etc/phoenix/disk.conf'
+    if not any(line.startswith('DISK_TOKEN=') for line in policy.read_text().splitlines()):return
+    required={'rootfs/usr/local/lib/phoenix_storage.py','rootfs/etc/phoenix/storage-resolve.sh',
+              'rootfs/usr/local/sbin/recording-disk','boot/alpine-init'}
+    if manifest.get('storage_policy')!='identity-v1' or not required<=manifest.get('files',{}).keys():
+        raise ValueError('This update does not support the configured storage identity; use a storage-aware Phoenix release')
+
+
 def stage(path):
     state = read_state(path)
     if state['phase'] not in ('uploaded', 'stage-queued'): raise ValueError('This session cannot be staged again')
     if sha(path/'package.tar.gz') != state['package_sha256']: raise ValueError('Transferred package differs')
     manifest, files = package(path/'package.tar.gz', allow_unsigned=state.get('allow_unsigned', False))
     if environment() != state['device']: raise ValueError('Device identity changed')
+    check_storage_compatibility(manifest)
     if shutil.disk_usage(DISK).free < max(2*1024**3, sum(p.stat().st_size for p in ACTIVE.rglob('*') if p.is_file() and not p.is_symlink())*2):
         raise ValueError('Insufficient disk space for a staged core and backup')
     left, right = path/'exchange-probe-a', path/'exchange-probe-b'

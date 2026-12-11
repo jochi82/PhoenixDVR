@@ -4,11 +4,17 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 unset LD_PRELOAD LD_LIBRARY_PATH
 root=/data/nexus-loader-test-v1
 state=/run/nexus-display.pid
-[ "$(cat /etc/boot-policy)" = PRIMARY_ONCE_V1 ] || exit 1
+setup=0
+if [ -f /run/phoenix-setup-mode ]; then
+ setup=1
+ root=/var/lib/phoenix/display/runtime
+else
+ [ "$(cat /etc/boot-policy)" = PRIMARY_ONCE_V1 ] || exit 1
+ [ "$(cat /run/alpine-data-status)" = DATA_MOUNTED_RW ] || exit 1
+fi
 [ "$(uname -r)" = 4.1.20-1.9 ] || exit 1
 case "$(cat /proc/cmdline)" in *initrd=*) echo 'STOP: external initramfs boot'; exit 1;; esac
 case "$(cat /proc/cmdline)" in *'bmem=768m@1279m bmem=970m@2099m'*) ;; *) echo 'STOP: memory settings differ'; exit 1;; esac
-[ "$(cat /run/alpine-data-status)" = DATA_MOUNTED_RW ] || exit 1
 [ "$(cat "$root/runtime-id.txt")" = NEXUS_RUNTIME_V1 ] || exit 1
 for f in /proc/[0-9]*/cmdline; do
  if tr '\000' '\n' < "$f" 2>/dev/null | grep -F -x /usr/local/bin/nxserver/nxserver >/dev/null; then
@@ -31,6 +37,7 @@ if grep -E '^nexus ' /proc/modules >/dev/null; then
  echo 'STOP: module already loaded; use a clean boot'; exit 1
 fi
 module=/mnt/recording-disk/alpine-system/modules/nexus.ko
+[ "$setup" = 0 ] || module=/var/lib/phoenix/display/nexus.ko
 check "$module" 11eb1c2850aa30c1706b3cc16b79dece
 cp "$module" /tmp/nexus-display.ko
 cmp "$module" /tmp/nexus-display.ko

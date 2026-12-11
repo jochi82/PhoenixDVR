@@ -36,6 +36,9 @@ def build(runtime, signing_key, output, public_key=None):
     version = files['data/native-frontend/version.txt'].decode().strip()
     manifest = {'format': 1, 'version': version, 'kernel': '4.1.20-1.9', 'alpine': '3.24.3',
                 'settings_migration': 'none', 'files': {name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'mode': modes[name]} for name, data in sorted(files.items())}}
+    storage_files={'rootfs/usr/local/lib/phoenix_storage.py','rootfs/etc/phoenix/storage-resolve.sh',
+                   'rootfs/usr/local/sbin/recording-disk','boot/alpine-init'}
+    if storage_files<=files.keys():manifest['storage_policy']='identity-v1'
     raw = (json.dumps(manifest, sort_keys=True, separators=(',', ':'))+'\n').encode()
     key_path = public_key or ROOT/'source/provision/update-public-key.json'
     contents = {'manifest.json': raw, **{'files/'+name: data for name, data in files.items()}}

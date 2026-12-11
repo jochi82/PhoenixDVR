@@ -1,4 +1,4 @@
-"""Key-only SSH for an existing-install stop; all changes stay in the RAM root."""
+"""Key-only SSH for the paired setup PC; all changes stay in the RAM root."""
 import base64,ipaddress,json,os,re,secrets,socket,subprocess,sys,time
 from pathlib import Path
 

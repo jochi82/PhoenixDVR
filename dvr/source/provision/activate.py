@@ -34,10 +34,22 @@ def verify(candidate):
         path = (system/relative).resolve()
         if not path.is_relative_to(system) or sha(path) != expected:
             raise ValueError('Candidate differs: ' + relative)
-    model = ''.join(Path('/sys/class/block/sda/device/model').read_text().split())
-    if model != metadata['disk_model'] or int(Path('/sys/class/block/sda/size').read_text()) != metadata['disk_sectors'] \
-       or int(Path('/sys/class/block/sda1/size').read_text()) != metadata['part_sectors']:
+    rows = [r.split() for r in Path('/proc/mounts').read_text().splitlines()]
+    mounted = [r for r in rows if len(r)>=4 and r[1:3]==[str(DISK),'xfs']]
+    if len(mounted)!=1 or not re.fullmatch('/dev/sd[a-z]1',mounted[0][0]): raise ValueError('Expected XFS storage mount')
+    device=Path(mounted[0][0]); node=Path('/sys/class/block')/device.name[:-1]
+    model=''.join((node/'device/model').read_text().split())
+    if model != metadata['disk_model'] or int((node/'size').read_text()) != metadata['disk_sectors'] \
+       or int((Path('/sys/class/block')/device.name/'size').read_text()) != metadata['part_sectors']:
         raise ValueError('Candidate was prepared for a different disk')
+    if 'storage' in metadata:
+        with device.open('rb',buffering=0) as stream: header=stream.read(64)
+        if header[:4]!=b'XFSB' or header[32:48].hex()!=metadata['storage']['uuid']: raise ValueError('Candidate filesystem identity differs')
+        serial=node/'device/serial';serial=''.join(serial.read_text().split()) if serial.is_file() else ''
+        physical=str((node/'device').resolve());transport='usb' if '/usb' in physical else 'sata' if '/ata' in physical else ''
+        if serial!=metadata['storage']['serial'] or transport!=metadata['storage']['transport']:raise ValueError('Candidate physical storage differs')
+        metadata['storage']['device']=str(device)
+    elif str(device)!='/dev/sda1':raise ValueError('Legacy candidates require sda1')
     return system, metadata
 
 
@@ -98,7 +110,7 @@ def main():
     disk_root = Path('/run/phoenix-root-mode').is_file()
     subprocess.run(['/usr/local/sbin/data-stop'], check=True)
     if not disk_root:
-        subprocess.run(['mount','-t','xfs','-o','rw,noatime','/dev/sda1',str(DISK)], check=True)
+        subprocess.run(['mount','-t','xfs','-o','rw,noatime',metadata.get('storage',{}).get('device','/dev/sda1'),str(DISK)], check=True)
     moved_old = moved_new = reset_settings = False
     try:
         persistence.initialize(active/'data',DISK,bootstrap=system/'data')

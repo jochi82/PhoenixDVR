@@ -33,6 +33,29 @@ The Windows executable is `build/PhoenixSetup.exe`. Its USB payload is under
 `build/usb-payload`. The build script uses an optimized release configuration and
 runs the C#, GUI and USB-formatting checks.
 
+The installer does not partition or format its SATA/external USB storage drive.
+Prepare replacement disks separately with a first XFS partition compatible with
+the DVR's Linux 4.1 kernel (legacy XFS v4; modern default features may not work).
+Eligible drives require at least 64 GiB and 512-byte logical sectors. The USB
+payload does not include storage formatting tools; the old `--storage-tools`
+build option is removed. Boot-stick FAT32 preparation on the PC is unchanged.
+The payload output must be a new directory.
+The HDMI page offers F2/local confirmation to enable its USB-keyboard
+root shell. Add `--local-terminal` to pre-enable it for a debug build, or
+`--no-setup-hdmi` to disable HDMI entirely. These options
+are included in the generated boot entries and payload checksums. Prepare the USB
+again and use the matching new EXE (payload protocol 7); an old EXE rejects it.
+Use `--output` for a separate build; released payloads must not be edited in place.
+
+The RAM display also needs `local_keyboard.py` in the stage-1 script copy and
+both payload builders. It reads Linux evdev keyboards outside Chromium and
+reports detection/activity on HDMI. Stage 2 starts paired, key-only SSH before
+storage review and reports its address/fingerprint to Connect a terminal on the
+PC. Updating only the desktop EXE does not deploy either change: update USB and
+boot the new RAM image once. Retain per-device `phoenix/setup-network.json` and
+the original PC setup session when refreshing a paused installer stick; never
+include that paired metadata in distributions.
+
 C# builds use `/optimize+ /debug-`. Native builds use optimization, `-g0` and
 compiler prefix maps for reproducible source paths; retain symbols required by
 runtime loaders. Distribute release binaries without separate debug files.
@@ -46,6 +69,9 @@ python -B -m unittest discover -s tests
 The tests cover boot selection, dependency discovery, storage guards, transport
 protocols and package validation. Hardware-dependent installation paths require
 separate device testing.
+Run the complete bootstrap Python suite on Linux, where the PTY/evdev, shell
+integration and IANA timezone data are available. The Windows build separately
+runs C# checks, GUI responsiveness and simulated boot-stick preparation checks.
 
 ## Package
 
@@ -165,7 +191,7 @@ Authenticode signing. Keep build/test evidence separate from device acceptance.
 
 Stage 2 explicitly loads packaged Python source, including extensionless commands
 such as phoenix-network. Network validation initializes in temporary Alpine after
-read-only HDD review and package verification, before configuration approval or
+package verification, before storage selection, configuration approval or
 HDD writes. The host regression tests import the packaged validator and exercise
 valid and invalid network settings; device installation still needs hardware testing.
 

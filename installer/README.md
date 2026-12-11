@@ -29,8 +29,8 @@ rollback, Utilities and the technical log.
 1. **Get ready**: a USB stick up to the 64 GB class, a network cable, the remote.
 2. **USB stick**: choose the stick and prepare it. Erasing asks for confirmation.
    The list refreshes when a stick is plugged in.
-3. **Connect**: DVR off, HDMI to the TV (the aerial can wait), USB stick in the
-   rear port, cable from the DVR straight to this PC, DVR on. A PC with only
+3. **Connect**: DVR off, HDMI to the TV (the aerial can wait), leave the Phoenix
+   USB stick out, cable from the DVR straight to this PC, DVR on. A PC with only
    Wi-Fi can instead use the household router: plug the DVR into the router
    that the PC's Wi-Fi uses (not a guest network, and with Wi-Fi client
    isolation off), then choose the Wi-Fi connection on the Find DVR page.
@@ -41,13 +41,22 @@ rollback, Utilities and the technical log.
    the sequence; wait at least 2 minutes before searching. Over Wi-Fi the
    search sends probes more slowly and takes about 10 minutes. In Advanced
    view, **I know the DVR's setup address** skips the search: type the 10.x
-   address an earlier search found (Setup keeps the last one).
-5. **Install**: the DVR is checked, then Install Phoenix asks for a DVR name and
+   address an earlier search found (Setup keeps the last one). After discovery
+   and verification, insert the prepared USB into the rear port when prompted;
+   keep the DVR powered on.
+5. **Install**: storage must already have an XFS first partition compatible with
+   Linux 4.1 (legacy XFS v4), on an internal SATA or external USB drive of at least
+   64 GiB with 512-byte logical sectors. Setup does not partition or format this
+   drive. Install Phoenix asks for a DVR name and
    one password (used for both root and Tvheadend unless "Use a different
    password for Tvheadend" is ticked; Advanced view always asks for both). The time zone comes from Windows. The DVR restarts during this
    step. If the prepared stick isn't found in the DVR's rear USB port, Setup
    pauses so it can be plugged in, then rescans and carries on (nothing has been
    written at that point).
+   Storage/configuration errors return to Ready with temporary Alpine connected.
+   **Connect a terminal** provides copyable SSH commands after paired key-only
+   SSH starts, before storage review. HDMI shows keyboard detection; press F2,
+   release, then F2 again to confirm the local root shell, or F3 for status.
 6. **Done**: leave the USB stick in, power off, move the cable to the household
    router, plug in the TV and aerial, power on and finish channel setup on the TV
    with the remote.
@@ -58,13 +67,14 @@ SSH details when its temporary maintenance server is available.
 
 ## Reconnect to temporary Alpine
 
-Choose **Fix a problem**, then **Setup stopped partway** to resume the newest saved session. In Advanced view the same page offers both actions below with a file picker. The Ethernet port selected on the Find box page is used. Keep the DVR powered on, its USB
+Choose **Fix a problem**, then **Setup stopped partway** to resume the newest saved session. In Advanced view the same page offers both actions below with a file picker. Reconnect automatically matches the saved Ethernet adapter ID and MAC; selecting it on Find DVR is unnecessary. The separate Restore SSH action uses that page's selected port. Keep the DVR powered on, its USB
 inserted and the direct Ethernet cable connected. Do not repeat the remote sequence.
 
 - **Reconnect to temporary Alpine** opens the original session's
   `ethernet-device/resume.json`, restores the PC address and resumes monitoring
-  the same installation process. A pending configuration prompt is shown again;
-  accepted passwords are not requested again. Completed or failed sessions report
+  the same installation process. A pending configuration prompt is shown again.
+  Ready-to-install repair checkpoints rescan storage and request fresh setup
+  details. A DVR reboot loses RAM state and repeats validation. Completed or failed sessions report
   their saved status without starting a second installation.
 - **Restore temporary Alpine SSH access** opens the original session's
   `recovery-connection.txt`, restores the PC address and verifies the SSH host

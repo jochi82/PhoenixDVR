@@ -4,7 +4,7 @@ $sourceRoot=Split-Path $PSScriptRoot -Parent
 $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path -LiteralPath $csc)) {throw '.NET Framework C# compiler was not found'}
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
-$Output=(Resolve-Path -LiteralPath $Output).Path
+$Output=(Resolve-Path -LiteralPath $Output).ProviderPath
 $exe=Join-Path $Output 'PhoenixSetup.exe'
 
 # Helper scripts ship as plain files in scripts\ beside the EXE (not embedded resources).
@@ -25,7 +25,7 @@ $manifest=Join-Path $Output 'app.manifest'
 $manifestXml=@'
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2026.12.5.36" processorArchitecture="amd64" name="Phoenix.Setup" type="win32"/>
+  <assemblyIdentity version="2026.12.11.37" processorArchitecture="amd64" name="Phoenix.Setup" type="win32"/>
   <description>Phoenix Setup</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security><requestedPrivileges><requestedExecutionLevel level="requireAdministrator" uiAccess="false"/></requestedPrivileges></security>

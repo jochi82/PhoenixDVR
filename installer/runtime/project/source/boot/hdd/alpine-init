@@ -23,11 +23,11 @@ done < /proc/mounts
 # This is the verified private boot archive copied by the disk-bound selector.
 "$BB" tar -xOzf /alpine.tar.gz ./etc/phoenix/disk.conf > /phoenix-disk.conf || fail disk-policy
 . /phoenix-disk.conf || fail disk-policy
-[ "$("$BB" cat /sys/class/block/sda/device/model | "$BB" tr -d ' \n')" = "$DISK_MODEL" ] || fail disk-model
-[ "$("$BB" cat /sys/class/block/sda/size)" = "$DISK_SECTORS" ] || fail disk-size
-[ "$("$BB" cat /sys/class/block/sda1/size)" = "$PART_SECTORS" ] || fail partition-size
+"$BB" tar -xOzf /alpine.tar.gz ./etc/phoenix/storage-resolve.sh > /phoenix-storage-resolve.sh || fail storage-resolver
+. /phoenix-storage-resolve.sh || fail storage-resolver
+resolve_storage || fail storage-identity
 "$BB" mkdir -p "$DISK" "$ROOT" || fail mountpoints
-"$BB" mount -t xfs -o rw,noatime /dev/sda1 "$DISK" || fail mount-disk
+"$BB" mount -t xfs -o rw,noatime "$PHOENIX_DEV" "$DISK" || fail mount-disk
 [ "$("$BB" cat "$DISK/alpine-system/storage-id.txt")" = ALPINE_HDD_SYSTEM_V1 ] || fail system-identity
 STORE="$DISK/phoenix-user-system"
 [ ! -L "$STORE" ] || fail store-link
@@ -64,7 +64,10 @@ if [ "$previous" != "$digest" ]; then
   for dir in usr usr/local usr/local/bin usr/local/sbin etc etc/phoenix root; do
    [ ! -L "$LIVE/$dir" ] && [ -d "$LIVE/$dir" ] || fail "Unsafe root directory $dir"
   done
-  for dir in usr/local/bin usr/local/sbin; do
+ [ ! -L "$LIVE/usr/local/lib" ] || fail managed-library-link
+ "$BB" mkdir -p "$LIVE/usr/local/lib" || fail managed-library-directory
+ for dir in usr/local/bin usr/local/sbin usr/local/lib; do
+   [ -d "$SEED/$dir" ] || continue
    for source in "$SEED/$dir/"*; do
     [ -f "$source" ] && [ ! -L "$source" ] || fail managed-script
     name=${source##*/}
@@ -78,6 +81,10 @@ if [ "$previous" != "$digest" ]; then
    "$BB" cp -p "$SEED/$name" "$LIVE/$name.new" || fail copy-identity
    "$BB" mv -f "$LIVE/$name.new" "$LIVE/$name" || fail replace-identity
   done
+  if [ -f "$SEED/etc/phoenix/storage-resolve.sh" ]; then
+   [ ! -L "$LIVE/etc/phoenix/storage-resolve.sh" ] && [ ! -d "$LIVE/etc/phoenix/storage-resolve.sh" ] || fail resolver-link
+   "$BB" cp -p "$SEED/etc/phoenix/storage-resolve.sh" "$LIVE/etc/phoenix/storage-resolve.sh" || fail copy-resolver
+  fi
   for dir in etc/dropbear root/.ssh; do
    # Replace these directories so revoked keys cannot reappear.
    [ ! -L "$LIVE/$dir" ] || fail identity-directory-link

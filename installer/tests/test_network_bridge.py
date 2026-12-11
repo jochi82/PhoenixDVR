@@ -6,6 +6,77 @@ def load(name):
  s=importlib.util.spec_from_file_location('phoenix_'+name.replace('-','_'),ROOT/'bootstrap'/name)
  m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
 class NetworkBridgeTests(unittest.TestCase):
+ def test_early_ssh_key_exchange_and_access_survive_storage_error_and_reconnect(self):
+  import base64
+  with tempfile.TemporaryDirectory() as folder:
+   root=Path(folder);m,config,session=self.session(root)
+   code='''import sys,json
+sys.path.insert(0,BOOTSTRAP)
+import stage2,recovery
+def event(kind,**fields):print('PHOENIX_EVENT '+json.dumps(dict(event=kind,**fields)),flush=True)
+stage2.event=event
+def start(ethernet):
+ assert ethernet
+ assert recovery.receive_key()=='ssh-ed25519 QUJD fixture'
+ return dict(ready=True,address='169.254.3.1',port=22,host_fingerprint='SHA256:QUJD')
+recovery.start=start
+event('progress',kernel_slot=0,root_slot=0)
+event('need-policy',protocol_version=2)
+assert sys.stdin.readline().startswith('PHOENIX_POLICY ')
+stage2.ETHERNET=True
+event('terminal-access',access=stage2.maintenance_access())
+try:stage2.request_retry('ready-to-install','Blank disk',restartable=True)
+except InterruptedError:event('stopped')
+'''
+   (root/'stage2.py').write_text(code.replace('BOOTSTRAP',repr(str(ROOT/'bootstrap'))))
+   stream,state,close=self.connect(m,config,session);self.until(stream,'need-policy');stream.write(b'PHOENIX_POLICY e30=\n')
+   self.until(stream,'need-recovery-key');stream.write(b'PHOENIX_RECOVERY_KEY '+base64.b64encode(b'ssh-ed25519 QUJD fixture')+b'\n')
+   access=self.until(stream,'terminal-access');self.assertTrue(access['access']['ready']);first=self.until(stream,'need-retry');pid=session.child.pid;close()
+   stream,state,close=self.connect(m,config,session);self.assertEqual(self.until(stream,'terminal-access'),access)
+   again=self.until(stream,'need-retry');self.assertEqual(first['retry_id'],again['retry_id']);self.assertEqual(session.child.pid,pid)
+   stream.write(b'PHOENIX_RETRY '+base64.b64encode(json.dumps({'retry_id':again['retry_id'],'retry':False}).encode())+b'\n');self.until(stream,'stopped');close()
+ def test_ready_error_preserves_process_policy_and_connection_across_resume(self):
+  import base64
+  with tempfile.TemporaryDirectory() as folder:
+   root=Path(folder);m,config,session=self.session(root)
+   code='''import sys,json
+sys.path.insert(0,BOOTSTRAP)
+import stage2
+def event(kind,**fields):print('PHOENIX_EVENT '+json.dumps(dict(event=kind,**fields)),flush=True)
+stage2.event=event
+def attempt():
+ event('progress',kernel_slot=0,root_slot=0)
+ event('need-policy',protocol_version=2)
+ assert sys.stdin.readline().startswith('PHOENIX_POLICY ')
+ event('need-config',echo_disabled=True)
+ assert sys.stdin.readline().startswith('PHOENIX_CONFIG ')
+ stage2.request_retry('ready-to-install','Stable serial missing; prepare the drive elsewhere',restartable=True)
+ event('need-storage',protocol_version=1,request_id='b'*32,disks=[])
+ assert sys.stdin.readline().startswith('PHOENIX_STORAGE ')
+ event('need-config',echo_disabled=True)
+ assert sys.stdin.readline().startswith('PHOENIX_CONFIG ')
+ event('complete')
+stage2.main=attempt
+stage2.run_session()
+'''
+   (root/'stage2.py').write_text(code.replace('BOOTSTRAP',repr(str(ROOT/'bootstrap'))))
+   stream,state,close=self.connect(m,config,session);self.until(stream,'need-policy');stream.write(b'PHOENIX_POLICY e30=\n')
+   self.until(stream,'need-config');stream.write(b'PHOENIX_CONFIG e30=\n');first=self.until(stream,'need-retry');pid=session.child.pid;close()
+   self.assertIsNone(session.child.poll());self.assertFalse(session.child.stdin.closed)
+   stream,state,close=self.connect(m,config,session);self.assertTrue(state['policy_received']);self.assertFalse(state['configuration_received'])
+   second=self.until(stream,'need-retry');self.assertEqual(first['retry_id'],second['retry_id'])
+   value=base64.b64encode(json.dumps({'retry_id':second['retry_id'],'retry':True}).encode()).decode()
+   stream.write(('PHOENIX_RETRY '+value+'\n').encode());self.until(stream,'need-storage');self.assertEqual(session.child.pid,pid)
+   stream.write(b'PHOENIX_STORAGE e30=\n');self.until(stream,'need-config');stream.write(b'PHOENIX_CONFIG e30=\n');self.until(stream,'complete');close()
+ def test_storage_selection_is_retained_pending_and_accepts_only_its_reply(self):
+  from types import SimpleNamespace
+  m=load('network-bridge.py');session=m.InstallerSession(Path('unused'),'2'*64)
+  evt={'event':'need-storage','protocol_version':1,'request_id':'a'*32,'disks':[]}
+  session.record(evt);self.assertEqual(session.pending[1],evt)
+  wire=io.BytesIO();session.child=SimpleNamespace(stdin=wire)
+  session.submit(b'PHOENIX_CONFIG ignored\n');self.assertEqual(session.pending[1],evt)
+  session.submit(b'PHOENIX_STORAGE approved\n');self.assertIsNone(session.pending)
+  self.assertEqual(wire.getvalue(),b'PHOENIX_STORAGE approved\n');self.assertFalse(session.configured)
  def config(self):return {'version':1,'device_ip':'169.254.3.1','host_ip':'169.254.3.2','port':18991,'token':'1'*64,'device_cid_sha256':'2'*64}
  def test_only_direct_subnet_and_session_identity_allowed(self):
   m=load('network-bridge.py');m.validate_config(self.config())
@@ -86,8 +157,14 @@ print('PHOENIX_EVENT {"event":"complete"}',flush=True)
   with tempfile.TemporaryDirectory() as folder:
    root=Path(folder);m,config,session=self.session(root)
    (root/'stage2.py').write_text("print('PHOENIX_EVENT {\"event\":\"failed\",\"message\":\"stopped safely\"}',flush=True)\n")
-   stream,state,close=self.connect(m,config,session);self.until(stream,'failed');pid=session.child.pid;close()
-   stream,state,close=self.connect(m,config,session);self.until(stream,'failed');self.assertEqual(session.child.pid,pid);close()
+   stream,state,close=self.connect(m,config,session);first=self.until(stream,'need-retry');pid=session.child.pid;close()
+   stream,state,close=self.connect(m,config,session);again=self.until(stream,'need-retry');self.assertEqual(session.child.pid,pid)
+   self.assertEqual(first['retry_id'],again['retry_id']);self.assertFalse(again['restartable'])
+   import base64
+   session.submit(('PHOENIX_RETRY '+base64.b64encode(json.dumps({'retry_id':again['retry_id'],'retry':True}).encode()).decode()+'\n').encode())
+   self.assertIsNotNone(session.pending);self.assertEqual(session.child.pid,pid)
+   stream.write(('PHOENIX_RETRY '+base64.b64encode(json.dumps({'retry_id':again['retry_id'],'retry':False}).encode()).decode()+'\n').encode())
+   self.until(stream,'stopped');close()
  def test_stage2_pipe_config_does_not_use_terminal_api(self):
   # Test the actual receive_config with a pipe-like input, rather than mirroring it.
   import sys,types
@@ -104,7 +181,7 @@ print('PHOENIX_EVENT {"event":"complete"}',flush=True)
    (root/'stage2.py').write_text("import sys\nprint('PHOENIX_EVENT {\"event\":\"need-retry\",\"protocol_version\":1,\"retry_id\":\"aaaaaaaaaaaaaaaa\",\"code\":\"usb-missing\"}',flush=True)\nassert sys.stdin.readline().startswith('PHOENIX_RETRY ')\nprint('PHOENIX_EVENT {\"event\":\"failed\",\"message\":\"test finished\"}',flush=True)\n")
    stream,state,close=self.connect(m,config,session);first=self.until(stream,'need-retry');pid=session.child.pid;close()
    stream,state,close=self.connect(m,config,session);second=self.until(stream,'need-retry');self.assertEqual(first['retry_id'],second['retry_id'])
-   stream.write(b'PHOENIX_RETRY e30=\n');self.until(stream,'failed');self.assertEqual(session.child.pid,pid);close()
+   stream.write(b'PHOENIX_RETRY e30=\n');paused=self.until(stream,'need-retry');self.assertEqual(paused['code'],'installer-paused');self.assertEqual(session.child.pid,pid);close()
 
  def test_rejected_configuration_is_not_reported_as_accepted_on_reconnect(self):
   with tempfile.TemporaryDirectory() as folder:

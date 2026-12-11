@@ -15,14 +15,14 @@ disk=/mnt/hdd-boot
 "$BB" mount -t sysfs sysfs /sys || recover
 "$BB" mount -t devtmpfs devtmpfs /dev || recover
 "$BB" mkdir -p "$disk" || recover
+@STORAGE_POLICY@
+@STORAGE_RESOLVER@
 n=0
-while [ ! -b /dev/sda1 ]; do
+while ! resolve_storage; do
  n=$((n+1)); [ "$n" -lt 30 ] || recover
  "$BB" sleep 1
 done
-[ "$("$BB" cat /sys/class/block/sda/size)" = @DISK_SECTORS@ ] || recover
-[ "$("$BB" cat /sys/class/block/sda1/size)" = @PART_SECTORS@ ] || recover
-"$BB" mount -t xfs -o rw,noatime /dev/sda1 "$disk" || recover
+"$BB" mount -t xfs -o rw,noatime "$PHOENIX_DEV" "$disk" || recover
 [ "$("$BB" cat "$disk/alpine-system/storage-id.txt")" = ALPINE_HDD_SYSTEM_V1 ] || recover
 src="$disk/alpine-system/boot"
 stock=0
