@@ -34,9 +34,11 @@ def verify(candidate):
         path = (system/relative).resolve()
         if not path.is_relative_to(system) or sha(path) != expected:
             raise ValueError('Candidate differs: ' + relative)
+    node = metadata.get('disk_node','sda1')
+    if node not in ('sda','sda1'):raise ValueError('Invalid candidate disk node')
     model = ''.join(Path('/sys/class/block/sda/device/model').read_text().split())
     if model != metadata['disk_model'] or int(Path('/sys/class/block/sda/size').read_text()) != metadata['disk_sectors'] \
-       or int(Path('/sys/class/block/sda1/size').read_text()) != metadata['part_sectors']:
+       or int((Path('/sys/class/block')/node/'size').read_text()) != metadata['part_sectors']:
         raise ValueError('Candidate was prepared for a different disk')
     return system, metadata
 
@@ -98,7 +100,7 @@ def main():
     disk_root = Path('/run/phoenix-root-mode').is_file()
     subprocess.run(['/usr/local/sbin/data-stop'], check=True)
     if not disk_root:
-        subprocess.run(['mount','-t','xfs','-o','rw,noatime','/dev/sda1',str(DISK)], check=True)
+        subprocess.run(['mount','-t','xfs','-o','rw,noatime','/dev/'+metadata.get('disk_node','sda1'),str(DISK)], check=True)
     moved_old = moved_new = reset_settings = False
     try:
         persistence.initialize(active/'data',DISK,bootstrap=system/'data')

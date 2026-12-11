@@ -80,7 +80,7 @@ def locate_usb():
 def ensure_usb(expected_manifest):
     device=locate_usb()
     if harvest.sha(USB/'phoenix/SHA256SUMS')!=expected_manifest:raise RecoverableError('Reinsert the original prepared USB payload')
-    if device=='/dev/sda1':raise ValueError('USB occupies the internal-disk device')
+    if device in ('/dev/sda','/dev/sda1'):raise ValueError('USB occupies the internal-disk device')
     return device
 
 
@@ -88,7 +88,7 @@ def require_readonly_disk():
     mounts=[line.split() for line in Path('/proc/mounts').read_text().splitlines()]
     record=next((fields for fields in mounts if len(fields)>=4 and fields[1]==str(DISK)),None)
     if record is None:raise RecoverableError('Mount the verified HDD read-only before retrying')
-    if record[0]!='/dev/sda1' or record[2]!='xfs':raise ValueError('Unexpected filesystem at the HDD mount')
+    if record[0]!=disk_target() or record[2]!='xfs':raise ValueError('Unexpected filesystem at the HDD mount')
     if 'ro' not in record[3].split(','):raise RecoverableError('Return the HDD mount to read-only before retrying')
 
 
@@ -213,12 +213,24 @@ def receive_config(model,free):
     finally:
         if attrs is not None:termios.tcsetattr(sys.stdin.fileno(),termios.TCSANOW,attrs)
 
+def disk_target():
+    candidates=[]
+    for name in ('sda','sda1'):
+        node=Path('/dev')/name
+        if not node.is_block_device():continue
+        with node.open('rb') as stream:
+            if stream.read(4)==b'XFSB':candidates.append(str(node))
+    if len(candidates)!=1:raise RecoverableError('Missing or ambiguous XFS target')
+    if candidates[0]=='/dev/sda' and any(Path('/sys/class/block').glob('sda[0-9]*')):
+        raise RecoverableError('Whole disk XFS has conflicting partitions')
+    return candidates[0]
+
 def check_disk(usbdev):
-    if usbdev=='/dev/sda1':raise ValueError('USB occupies sda1; internal-disk layout differs')
-    if not Path('/dev/sda1').is_block_device():raise RecoverableError('Internal HDD partition missing')
+    if usbdev in ('/dev/sda','/dev/sda1'):raise ValueError('USB occupies sda1; internal-disk layout differs')
+    if not Path('/dev/sda').is_block_device():raise RecoverableError('Internal HDD missing')
     if Path('/sys/class/block/sda/removable').read_text().strip()!='0':raise ValueError('Internal disk is removable')
     if '/ata' not in str(Path('/sys/class/block/sda/device').resolve()):raise ValueError('sda is not the expected SATA disk')
-    return Path('/sys/class/block/sda/device/model').read_text().strip()
+    return (Path('/sys/class/block/sda/device/model').read_text().strip(),disk_target(),Path('/sys/class/block/sda/size').read_text().strip())
 
 def check_initial_target(disk):
     disk=Path(disk)
@@ -296,8 +308,8 @@ def main():
         device=locate_usb();run('sha256sum','-c','phoenix/SHA256SUMS',cwd=USB,stdout=subprocess.DEVNULL);return device
     usbdev=retry_step('usb-checksums','USB files could not be verified. Check the USB connection and restore the correct prepared payload, then Retry. Checksums remain required.',verify_usb)
     usb_manifest=harvest.sha(USB/'phoenix/SHA256SUMS')
-    model=retry_step('hdd-unavailable','The internal HDD is unavailable. Check its availability, then Retry. No disk will be formatted.',lambda:check_disk(usbdev));DISK.mkdir(parents=True,exist_ok=True)
-    retry_step('hdd-mount','The HDD could not be mounted read-only. Close any shell or program holding the disk, then Retry.',lambda:run('mount','-t','xfs','-o','ro,norecovery','/dev/sda1',str(DISK)))
+    identity=retry_step('hdd-unavailable','The internal HDD is unavailable. Check its availability, then Retry. No disk will be formatted.',lambda:check_disk(usbdev));model,target,_=identity;DISK.mkdir(parents=True,exist_ok=True)
+    retry_step('hdd-mount','The HDD could not be mounted read-only. Close any shell or program holding the disk, then Retry.',lambda:run('mount','-t','xfs','-o','ro,norecovery',target,str(DISK)))
     review_initial_target()
     free=retry_step('hdd-space','Phoenix requires at least 20 GiB free. Free space using your maintenance shell, close files on the HDD, then Retry. The installer does not delete existing files.',check_space)
     # Work in RAM until firmware hashes are known and the operator approves HDD writes.
@@ -329,8 +341,8 @@ def main():
     retry_step('usb-missing','Reinsert the original prepared USB and close any shell using its mount, then Retry.',lambda:ensure_usb(usb_manifest))
     retry_step('hdd-busy','The HDD is busy. Run cd /root in other DVR shells and close files on the HDD, then Retry.',lambda:run('umount',str(DISK)))
     def writable_disk():
-        if check_disk(usbdev)!=model:raise ValueError('Internal HDD identity changed')
-        run('mount','-t','xfs','-o','rw,noatime','/dev/sda1',str(DISK))
+        if check_disk(usbdev)!=identity:raise ValueError('Internal HDD identity changed')
+        run('mount','-t','xfs','-o','rw,noatime',target,str(DISK))
     retry_step('hdd-mount','The verified HDD could not be mounted for installation. Close other disk users, then Retry.',writable_disk)
     work=DISK/('phoenix-install-'+str(int(time.time()))+'-'+secrets.token_hex(4))
     work.mkdir(mode=0o700,exist_ok=False)
@@ -350,7 +362,7 @@ def main():
     prepare.prepare(args);del answers;config.pop('root_password');config.pop('tvh_password')
     candidate_meta=candidate/'candidate.json';candidate_data=json.loads(candidate_meta.read_text());candidate_data['firmware_slots']=firmware_slots;candidate_meta.write_bytes((json.dumps(candidate_data,indent=2)+'\n').encode('utf-8'))
     activate=module('candidate_verifier',package/'activate.py');system,metadata=activate.verify(candidate)
-    expected=slots.render((package/'project/source/boot/hdd/boot.txt').read_text(),kernel_slot,root_slot).encode('ascii')
+    expected=slots.render((package/'project/source/boot/hdd/boot.txt').read_text().replace('/dev/sda1',target),kernel_slot,root_slot).encode('ascii')
     if (system/'boot/boot.txt').read_bytes()!=expected:raise ValueError('Prepared boot script differs from selected firmware slots')
     persistence=prepare.module('initial_persistence',package/'project/source/provision/persistence.py')
     # This is initial installation, not the existing-core activation path.

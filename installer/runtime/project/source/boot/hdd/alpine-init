@@ -23,11 +23,13 @@ done < /proc/mounts
 # This is the verified private boot archive copied by the disk-bound selector.
 "$BB" tar -xOzf /alpine.tar.gz ./etc/phoenix/disk.conf > /phoenix-disk.conf || fail disk-policy
 . /phoenix-disk.conf || fail disk-policy
+DISK_NODE=${DISK_NODE:-sda1}
+case "$DISK_NODE" in sda|sda1) ;; *) fail disk-node ;; esac
 [ "$("$BB" cat /sys/class/block/sda/device/model | "$BB" tr -d ' \n')" = "$DISK_MODEL" ] || fail disk-model
 [ "$("$BB" cat /sys/class/block/sda/size)" = "$DISK_SECTORS" ] || fail disk-size
-[ "$("$BB" cat /sys/class/block/sda1/size)" = "$PART_SECTORS" ] || fail partition-size
+[ "$("$BB" cat /sys/class/block/$DISK_NODE/size)" = "$PART_SECTORS" ] || fail partition-size
 "$BB" mkdir -p "$DISK" "$ROOT" || fail mountpoints
-"$BB" mount -t xfs -o rw,noatime /dev/sda1 "$DISK" || fail mount-disk
+"$BB" mount -t xfs -o rw,noatime /dev/$DISK_NODE "$DISK" || fail mount-disk
 [ "$("$BB" cat "$DISK/alpine-system/storage-id.txt")" = ALPINE_HDD_SYSTEM_V1 ] || fail system-identity
 STORE="$DISK/phoenix-user-system"
 [ ! -L "$STORE" ] || fail store-link
